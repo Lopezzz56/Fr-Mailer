@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
+  ArrowLeft,
   ArrowRight,
   ArrowUp,
   ArrowDown,
@@ -955,17 +956,29 @@ export function AdvancedCampaignStudio({
 
       {/* Core campaign setup */}
       {wizardStep === 0 && audienceMode === "import" && (
-        <Panel>
-          <ImportPage
-            embedded
-            onCancel={() => setAudienceMode("select")}
-            onImportComplete={(list) => {
-              setContactListId(list.id);
-              setAudienceMode("select");
-              toast.success("Audience imported", `${list.name} is selected for this campaign.`);
-            }}
-          />
-        </Panel>
+        <div className="space-y-3">
+          <div>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<ArrowLeft className="h-4 w-4" />}
+              onClick={() => setAudienceMode("select")}
+            >
+              Back to Contacts
+            </Button>
+          </div>
+          <Panel>
+            <ImportPage
+              embedded
+              onCancel={() => setAudienceMode("select")}
+              onImportComplete={(list) => {
+                setContactListId(list.id);
+                setAudienceMode("select");
+                toast.success("Audience imported", `${list.name} is selected for this campaign.`);
+              }}
+            />
+          </Panel>
+        </div>
       )}
       {wizardStep === 0 && audienceMode === "select" && <Panel
         title="Contacts & campaign details"
@@ -1159,6 +1172,22 @@ export function AdvancedCampaignStudio({
 
       {wizardStep === 1 && emailMode === "create" && (
         <div className="space-y-4">
+          <div>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<ArrowLeft className="h-4 w-4" />}
+              onClick={() => {
+                setEmailMode("select");
+                if (targetSequenceStep !== null) {
+                  setWizardStep(2);
+                  setTargetSequenceStep(null);
+                }
+              }}
+            >
+              {targetSequenceStep !== null ? "Back to Sequence" : "Back to Campaign Templates"}
+            </Button>
+          </div>
           <TemplateEditorPage
             embedded
             campaignId={campaignId}
@@ -1189,6 +1218,19 @@ export function AdvancedCampaignStudio({
 
       {wizardStep === 1 && emailMode === "edit" && editingTemplateId && (
         <div className="space-y-4">
+          <div>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<ArrowLeft className="h-4 w-4" />}
+              onClick={() => {
+                setEditingTemplateId(null);
+                setEmailMode("select");
+              }}
+            >
+              Back to Campaign Templates
+            </Button>
+          </div>
           <TemplateEditorPage
             embedded
             initialTemplateId={editingTemplateId}
