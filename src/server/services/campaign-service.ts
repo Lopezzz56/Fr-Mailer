@@ -827,123 +827,155 @@ export async function rescheduleRemainingCampaign(req: Request, id: string, sche
     throw AppError.conflict("INVALID_STATUS", "Only approved, sending, or paused campaigns can have remaining sends rescheduled.");
   }
 
-  return prisma.$transaction(async (tx) => {
-    await tx.campaign.update({
-      where: { id },
-      data: { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue },
-    });
-
-    for (const step of scheduleConfig.steps) {
-      await tx.campaignSequenceStep.updateMany({
-        where: { campaignId: id, stepIndex: step.stepIndex },
-        data: { delayDays: step.delayDays, delayBusinessDaysOnly: step.delayBusinessDaysOnly },
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.campaign.update({
+        where: { id },
+        data: { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue },
       });
-    }
 
-    let updatedInitial = 0;
-    let updatedFollowUps = 0;
-    let cancelledPastEndDate = 0;
-
-    if (scheduleConfig.initialSendAt) {
-      const initialAt = new Date(scheduleConfig.initialSendAt);
-      const res = await tx.send.updateMany({
-        where: { campaignId: id, stepIndex: 0, status: "PENDING" },
-        data: { scheduledFor: initialAt },
-      });
-      updatedInitial = res.count;
-      await tx.campaignRecipientState.updateMany({
-        where: { campaignId: id, state: "PENDING_INITIAL" },
-        data: { nextActionAt: initialAt },
-      });
-    }
-
-    const pendingFollowUps = await tx.send.findMany({
-      where: { campaignId: id, status: "PENDING", stepIndex: { gt: 0 } },
-      select: { id: true, email: true, stepIndex: true },
-    });
-
-    if (pendingFollowUps.length > 0) {
-      const [states, priorSent, seqSteps] = await Promise.all([
-        tx.campaignRecipientState.findMany({
-          where: { campaignId: id, email: { in: pendingFollowUps.map((s) => s.email) } },
-          select: { email: true, state: true },
-        }),
-        tx.send.findMany({
-          where: { campaignId: id, status: "SENT", email: { in: pendingFollowUps.map((s) => s.email) } },
-          select: { email: true, stepIndex: true, sentAt: true, messageId: true },
-        }),
-        tx.campaignSequenceStep.findMany({
-          where: { campaignId: id },
-          select: { stepIndex: true, delayDays: true, delayBusinessDaysOnly: true },
-        }),
-      ]);
-
-      const stateByEmail = new Map(states.map((s) => [s.email.toLowerCase(), s.state]));
-      const sentByKey = new Map(priorSent.map((s) => [`${s.email.toLowerCase()}:${s.stepIndex}`, s]));
-      const seqByIndex = new Map(seqSteps.map((s) => [s.stepIndex, s]));
-      const blockedStates = new Set(["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED", "COMPLETED"]);
-
-      for (const send of pendingFollowUps) {
-        const emailLower = send.email.toLowerCase();
-        const rState = stateByEmail.get(emailLower);
-        if (rState && blockedStates.has(rState)) continue;
-
-        const prev = sentByKey.get(`${emailLower}:${send.stepIndex - 1}`);
-        if (!prev?.sentAt) continue;
-
-        const stepCfg = scheduleConfig.steps.find((s) => s.stepIndex === send.stepIndex);
-        const seqStep = seqByIndex.get(send.stepIndex);
-        const nextAt = calculateStepScheduledTime({
-          baseDate: prev.sentAt,
-          delayDays: stepCfg?.delayDays ?? seqStep?.delayDays ?? 3,
-          delayBusinessDaysOnly: stepCfg?.delayBusinessDaysOnly ?? seqStep?.delayBusinessDaysOnly ?? true,
-          preferredTime: stepCfg?.preferredTime ?? "10:00",
-          allowedDays: stepCfg?.allowedDays ?? DEFAULT_ALLOWED_DAYS,
-          timezone: scheduleConfig.timezone,
+      for (const step of scheduleConfig.steps) {
+        await tx.campaignSequenceStep.updateMany({
+          where: { campaignId: id, stepIndex: step.stepIndex },
+          data: { delayDays: step.delayDays, delayBusinessDaysOnly: step.delayBusinessDaysOnly },
         });
+      }
 
-        if (isAfterEndDate(nextAt, scheduleConfig.endDate, scheduleConfig.timezone)) {
-          await tx.send.update({
-            where: { id: send.id },
+      let updatedInitial = 0;
+      let updatedFollowUps = 0;
+      let cancelledPastEndDate = 0;
+
+      if (scheduleConfig.initialSendAt) {
+        const initialAt = new Date(scheduleConfig.initialSendAt);
+        const res = await tx.send.updateMany({
+          where: { campaignId: id, stepIndex: 0, status: "PENDING" },
+          data: { scheduledFor: initialAt },
+        });
+        updatedInitial = res.count;
+        await tx.campaignRecipientState.updateMany({
+          where: { campaignId: id, state: "PENDING_INITIAL" },
+          data: { nextActionAt: initialAt },
+        });
+      }
+
+      const pendingFollowUps = await tx.send.findMany({
+        where: { campaignId: id, status: "PENDING", stepIndex: { gt: 0 } },
+        select: { id: true, email: true, stepIndex: true },
+      });
+
+      if (pendingFollowUps.length > 0) {
+        const pendingEmails = Array.from(new Set(pendingFollowUps.map((s) => s.email)));
+        const [states, priorSent, seqSteps] = await Promise.all([
+          tx.campaignRecipientState.findMany({
+            where: { campaignId: id, email: { in: pendingEmails } },
+            select: { email: true, state: true },
+          }),
+          tx.send.findMany({
+            where: { campaignId: id, status: "SENT", email: { in: pendingEmails } },
+            select: { email: true, stepIndex: true, sentAt: true, messageId: true },
+          }),
+          tx.campaignSequenceStep.findMany({
+            where: { campaignId: id },
+            select: { stepIndex: true, delayDays: true, delayBusinessDaysOnly: true },
+          }),
+        ]);
+
+        const stateByEmail = new Map(states.map((s) => [s.email.toLowerCase(), s.state]));
+        const sentByKey = new Map(priorSent.map((s) => [`${s.email.toLowerCase()}:${s.stepIndex}`, s]));
+        const seqByIndex = new Map(seqSteps.map((s) => [s.stepIndex, s]));
+        const blockedStates = new Set(["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED", "COMPLETED"]);
+
+        const cancelSendIds: string[] = [];
+        const cancelEmails: string[] = [];
+        const rescheduleBuckets = new Map<string, { nextAt: Date; sendIds: string[]; emails: string[] }>();
+
+        for (const send of pendingFollowUps) {
+          const emailLower = send.email.toLowerCase();
+          const rState = stateByEmail.get(emailLower);
+          if (rState && blockedStates.has(rState)) continue;
+
+          const prev = sentByKey.get(`${emailLower}:${send.stepIndex - 1}`);
+          if (!prev?.sentAt) continue;
+
+          const stepCfg = scheduleConfig.steps.find((s) => s.stepIndex === send.stepIndex);
+          const seqStep = seqByIndex.get(send.stepIndex);
+          const nextAt = calculateStepScheduledTime({
+            baseDate: prev.sentAt,
+            delayDays: stepCfg?.delayDays ?? seqStep?.delayDays ?? 3,
+            delayBusinessDaysOnly: stepCfg?.delayBusinessDaysOnly ?? seqStep?.delayBusinessDaysOnly ?? true,
+            preferredTime: stepCfg?.preferredTime ?? "10:00",
+            allowedDays: stepCfg?.allowedDays ?? DEFAULT_ALLOWED_DAYS,
+            timezone: scheduleConfig.timezone,
+          });
+
+          if (isAfterEndDate(nextAt, scheduleConfig.endDate, scheduleConfig.timezone)) {
+            cancelSendIds.push(send.id);
+            cancelEmails.push(send.email);
+          } else {
+            const key = nextAt.toISOString();
+            let bucket = rescheduleBuckets.get(key);
+            if (!bucket) {
+              bucket = { nextAt, sendIds: [], emails: [] };
+              rescheduleBuckets.set(key, bucket);
+            }
+            bucket.sendIds.push(send.id);
+            bucket.emails.push(send.email);
+          }
+        }
+
+        if (cancelSendIds.length > 0) {
+          const cancelled = await tx.send.updateMany({
+            where: { id: { in: cancelSendIds }, status: "PENDING" },
             data: { status: "CANCELLED", skipReason: "After sequence end date" },
           });
+          cancelledPastEndDate = cancelled.count;
           await tx.campaignRecipientState.updateMany({
-            where: { campaignId: id, email: send.email, state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] } },
+            where: {
+              campaignId: id,
+              email: { in: cancelEmails },
+              state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+            },
             data: { state: "COMPLETED", nextActionAt: null, nextStepIndex: null },
           });
-          cancelledPastEndDate++;
-        } else {
-          await tx.send.update({
-            where: { id: send.id },
-            data: { scheduledFor: nextAt },
+        }
+
+        for (const bucket of rescheduleBuckets.values()) {
+          const updated = await tx.send.updateMany({
+            where: { id: { in: bucket.sendIds }, status: "PENDING" },
+            data: { scheduledFor: bucket.nextAt },
           });
+          updatedFollowUps += updated.count;
           await tx.campaignRecipientState.updateMany({
-            where: { campaignId: id, email: send.email, state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] } },
-            data: { nextActionAt: nextAt },
+            where: {
+              campaignId: id,
+              email: { in: bucket.emails },
+              state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+            },
+            data: { nextActionAt: bucket.nextAt },
           });
-          updatedFollowUps++;
         }
       }
-    }
 
-    await audit(
-      req,
-      {
-        action: "campaign.reschedule",
-        entityType: "Campaign",
-        entityId: id,
-        metadata: {
-          timezone: scheduleConfig.timezone,
-          updatedInitial,
-          updatedFollowUps,
-          cancelledPastEndDate,
+      await audit(
+        req,
+        {
+          action: "campaign.reschedule",
+          entityType: "Campaign",
+          entityId: id,
+          metadata: {
+            timezone: scheduleConfig.timezone,
+            updatedInitial,
+            updatedFollowUps,
+            cancelledPastEndDate,
+          },
         },
-      },
-      tx
-    );
+        tx
+      );
 
-    return { updatedInitial, updatedFollowUps, cancelledPastEndDate };
-  });
+      return { updatedInitial, updatedFollowUps, cancelledPastEndDate };
+    },
+    { timeout: 60_000, maxWait: 10_000 }
+  );
 }
 
 export async function pauseCampaign(req: Request | null, id: string, reason?: string) {

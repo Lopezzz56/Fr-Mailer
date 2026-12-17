@@ -45,10 +45,12 @@ export const CampaignScheduleStepConfigSchema = z.object({
 
 export type CampaignScheduleStepConfig = z.infer<typeof CampaignScheduleStepConfigSchema>;
 
+const emptyToNull = (val: unknown) => (val === "" ? null : val);
+
 export const CampaignScheduleConfigSchema = z.object({
   timezone: z.string().min(1).refine(isValidTimeZone, "Invalid IANA timezone").default(DEFAULT_ORG_TIMEZONE),
-  initialSendAt: z.string().datetime().nullable().optional(),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").nullable().optional(),
+  initialSendAt: z.preprocess(emptyToNull, z.string().datetime().nullable().optional()),
+  endDate: z.preprocess(emptyToNull, z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").nullable().optional()),
   steps: z.array(CampaignScheduleStepConfigSchema).default([]),
 });
 

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
+  CampaignScheduleConfigSchema,
   DEFAULT_ALLOWED_DAYS,
   buildSchedulePreview,
   calculateStepScheduledTime,
@@ -177,6 +178,9 @@ describe("Advanced Sending & Follow-up Scheduling", () => {
       { stepIndex: 1, delayDays: 2, delayBusinessDaysOnly: true },
     ]);
 
+    mockTx.send.updateMany.mockResolvedValue({ count: 1 });
+    mockTx.campaignRecipientState.updateMany.mockResolvedValue({ count: 1 });
+
     const res = await rescheduleRemainingCampaign({ user: { id: "u1" } } as any, "camp-1", {
       timezone: "Asia/Kolkata",
       initialSendAt: null,
@@ -187,11 +191,30 @@ describe("Advanced Sending & Follow-up Scheduling", () => {
     });
 
     expect(res).toEqual({ updatedInitial: 0, updatedFollowUps: 1, cancelledPastEndDate: 0 });
-    expect(mockTx.send.update).toHaveBeenCalledTimes(1);
-    expect(mockTx.send.update).toHaveBeenCalledWith({
-      where: { id: "fu-active" },
+    expect(mockTx.send.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ["fu-active"] }, status: "PENDING" },
       data: { scheduledFor: new Date("2026-12-17T05:30:00.000Z") },
     });
+    expect(mockTx.campaignRecipientState.updateMany).toHaveBeenCalledWith({
+      where: {
+        campaignId: "camp-1",
+        email: { in: ["active@hotel.com"] },
+        state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+      },
+      data: { nextActionAt: new Date("2026-12-17T05:30:00.000Z") },
+    });
+  });
+
+  it("rejects invalid dates and invalid timezones in CampaignScheduleConfigSchema", () => {
+    expect(() =>
+      CampaignScheduleConfigSchema.parse({ timezone: "Invalid/Zone", steps: [] })
+    ).toThrow(/Invalid IANA timezone/);
+    expect(() =>
+      CampaignScheduleConfigSchema.parse({ timezone: "Asia/Kolkata", endDate: "17-12-2026", steps: [] })
+    ).toThrow(/YYYY-MM-DD/);
+    expect(
+      CampaignScheduleConfigSchema.parse({ timezone: "Asia/Kolkata", initialSendAt: "", endDate: "", steps: [] })
+    ).toEqual({ timezone: "Asia/Kolkata", initialSendAt: null, endDate: null, steps: [] });
   });
 
   it("rejects rescheduling completed or draft campaigns", async () => {
