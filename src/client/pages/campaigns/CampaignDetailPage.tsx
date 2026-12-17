@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
-import { FlaskConical, Inbox, Pause, Pencil, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Undo2, Users } from "lucide-react";
+import { Calendar, ChevronDown, ChevronRight, FlaskConical, Inbox, Pause, Pencil, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Undo2, Users } from "lucide-react";
 import { api, errorMessage } from "../../lib/api";
 import { useCampaign, useInvalidate, useMailbox, useReview, type CampaignDetail } from "../../lib/queries";
 import { useTitle } from "../../lib/hooks";
@@ -24,9 +24,11 @@ import { CampaignAnalyticsPanel } from "../../components/campaigns/CampaignAnaly
 import { CampaignCollaboratorsModal } from "../../components/campaigns/CampaignCollaboratorsModal";
 import { CampaignWorkflowSteps } from "../../components/campaigns/CampaignWorkflowSteps";
 import { EmailPreview } from "../../components/email/EmailPreview";
+import { AdvancedSendingConfig, buildDefaultScheduleConfig } from "../../components/campaigns/AdvancedSendingConfig";
 import { EmailSchema, type CampaignReviewDto } from "@shared/types";
+import type { CampaignScheduleConfig } from "@shared/scheduling";
 
-type DialogKey = null | "test" | "submit" | "approve" | "return" | "start" | "cancel" | "delete";
+type DialogKey = null | "test" | "submit" | "approve" | "return" | "start" | "schedule" | "cancel" | "delete";
 
 function TestSendDialog({ campaign, onClose }: { campaign: CampaignDetail; onClose: () => void }) {
   const { user } = useAuth();
@@ -164,14 +166,16 @@ function StatusBanner({ c }: { c: CampaignDetail }) {
           Audience and message content are locked. You can start sending when ready.
         </Callout>
       );
-    case "SENDING":
+    case "SENDING": {
+      const nextFuture = c.nextScheduledAt && new Date(c.nextScheduledAt).getTime() > Date.now();
       return c.waitingReason ? (
         <Callout tone="warning" title="Waiting">{c.waitingReason}</Callout>
       ) : (
-        <Callout tone="info" title="Sending">
+        <Callout tone="info" title={nextFuture ? `Scheduled · Next send ${formatDateTime(c.nextScheduledAt)}` : "Sending"}>
           Sending rate: {Math.min(c.sendRatePerMinute, 10)} emails/minute. Sending continues automatically; you can pause at any time.
         </Callout>
       );
+    }
     case "PAUSED":
       return <Callout tone="warning" title="Paused">{c.pausedReason ?? "Sending is on hold. Resume to continue where it stopped."}</Callout>;
     case "COMPLETED":
@@ -183,6 +187,143 @@ function StatusBanner({ c }: { c: CampaignDetail }) {
     case "CANCELLED":
       return <Callout title="Cancelled">Cancelled {timeAgo(c.cancelledAt)}. Messages already sent stay in the log.</Callout>;
   }
+}
+
+function StartSendingDialog({
+  campaign,
+  effectiveRate,
+  onClose,
+  onDone,
+}: {
+  campaign: CampaignDetail;
+  effectiveRate: number;
+  onClose: () => void;
+  onDone: () => Promise<unknown>;
+}) {
+  const toast = useToast();
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [scheduleConfig, setScheduleConfig] = useState<CampaignScheduleConfig>(() =>
+    buildDefaultScheduleConfig(campaign.sequenceSteps, campaign.scheduleConfig)
+  );
+  const [error, setError] = useState<string | null>(null);
+  const start = useMutation({
+    mutationFn: () =>
+      api.post(
+        `/api/campaigns/${campaign.id}/start`,
+        showAdvanced || campaign.scheduleConfig ? { scheduleConfig } : {}
+      ),
+    onSuccess: async () => {
+      await onDone();
+      toast.success(
+        showAdvanced && scheduleConfig.initialSendAt ? "Sending scheduled" : "Sending started"
+      );
+      onClose();
+    },
+    onError: (err) => setError(errorMessage(err)),
+  });
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      size={showAdvanced ? "lg" : "md"}
+      title={`Start sending to ${plural(campaign.counts.pending, "recipient")}?`}
+      description={`Emails send from ${campaign.fromEmail ?? "the mailbox"} at ${effectiveRate} emails/minute (300/24h per-mailbox safety limit). Sending continues automatically until all recipients are reached, and you can pause at any time.`}
+      footer={
+        <>
+          <Button onClick={onClose} disabled={start.isPending}>Cancel</Button>
+          <Button variant="primary" loading={start.isPending} onClick={() => start.mutate()}>
+            {showAdvanced && scheduleConfig.initialSendAt ? "Schedule Send" : "Start sending"}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((v) => !v)}
+          className="flex w-full items-center justify-between rounded-lg border border-line bg-surface-muted/40 px-3 py-2 text-xs font-medium text-ink hover:bg-surface-muted/70 transition-colors"
+        >
+          <span className="flex items-center gap-2">
+            <Calendar className="h-3.5 w-3.5 text-brand" />
+            Advanced Sending Configuration
+          </span>
+          {showAdvanced ? <ChevronDown className="h-4 w-4 text-ink-faint" /> : <ChevronRight className="h-4 w-4 text-ink-faint" />}
+        </button>
+
+        {showAdvanced && (
+          <AdvancedSendingConfig
+            value={scheduleConfig}
+            onChange={setScheduleConfig}
+            sequenceSteps={campaign.sequenceSteps}
+          />
+        )}
+
+        {error && <p className="text-xs text-danger">{error}</p>}
+      </div>
+    </Dialog>
+  );
+}
+
+function EditRemainingScheduleDialog({
+  campaign,
+  onClose,
+  onDone,
+}: {
+  campaign: CampaignDetail;
+  onClose: () => void;
+  onDone: () => Promise<unknown>;
+}) {
+  const toast = useToast();
+  const [scheduleConfig, setScheduleConfig] = useState<CampaignScheduleConfig>(() =>
+    buildDefaultScheduleConfig(campaign.sequenceSteps, campaign.scheduleConfig)
+  );
+  const [error, setError] = useState<string | null>(null);
+  const save = useMutation({
+    mutationFn: () =>
+      api.post<{ updatedInitial: number; updatedFollowUps: number; cancelledPastEndDate: number }>(
+        `/api/campaigns/${campaign.id}/schedule`,
+        { scheduleConfig }
+      ),
+    onSuccess: async (res) => {
+      await onDone();
+      const total = res.data.updatedInitial + res.data.updatedFollowUps;
+      toast.success(
+        "Remaining schedule updated",
+        total > 0 ? `Rescheduled ${plural(total, "unsent email")}.` : "Saved schedule for upcoming follow-ups."
+      );
+      onClose();
+    },
+    onError: (err) => setError(errorMessage(err)),
+  });
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      size="lg"
+      title="Edit Remaining Schedule"
+      description="Updates only unsent emails and remaining follow-ups. Already-sent emails, replies, bounces, and unsubscribes are preserved."
+      footer={
+        <>
+          <Button onClick={onClose} disabled={save.isPending}>Cancel</Button>
+          <Button variant="primary" loading={save.isPending} onClick={() => save.mutate()}>
+            Save Remaining Schedule
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <AdvancedSendingConfig
+          value={scheduleConfig}
+          onChange={setScheduleConfig}
+          sequenceSteps={campaign.sequenceSteps}
+          hideInitialSend={campaign.status !== "APPROVED"}
+        />
+        {error && <p className="text-xs text-danger">{error}</p>}
+      </div>
+    </Dialog>
+  );
 }
 
 export function CampaignDetailPage() {
@@ -241,6 +382,24 @@ export function CampaignDetailPage() {
       navigate(`/campaigns/${res.data.id}`);
     },
     onError: (err) => toast.error("Couldn't duplicate", errorMessage(err)),
+  });
+  const returnToDraft = useMutation({
+    mutationFn: () => api.post<CampaignDetail>(`/api/campaigns/${id}/return-to-draft`),
+    onSuccess: async () => {
+      await refresh();
+      toast.success("Returned to draft", "You can now edit templates, sequence, or recipients.");
+      navigate(`/campaigns/${id}/edit`);
+    },
+    onError: (err) => toast.error("Couldn't return to draft", errorMessage(err)),
+  });
+  const saveRemainingDraft = useMutation({
+    mutationFn: () => api.post<{ id: string }>(`/api/campaigns/${id}/save-remaining-draft`),
+    onSuccess: async (res) => {
+      await refresh();
+      toast.success("Saved remaining contacts as draft", "Edit the new draft and launch when ready.");
+      navigate(`/campaigns/${res.data.id}/edit`);
+    },
+    onError: (err) => toast.error("Couldn't save remaining as draft", errorMessage(err)),
   });
   const remove = useMutation({
     mutationFn: () => api.delete(`/api/campaigns/${id}`),
@@ -373,6 +532,21 @@ export function CampaignDetailPage() {
             )}
             <ActionMenu
               items={[
+                {
+                  label: "Edit Remaining Schedule",
+                  onSelect: () => setDialog("schedule"),
+                  hidden: !can("campaigns.control") || !["APPROVED", "SENDING", "PAUSED"].includes(c.status),
+                },
+                {
+                  label: "Return to draft to edit",
+                  onSelect: () => returnToDraft.mutate(),
+                  hidden: !can("campaigns.manage") || !(c.status === "APPROVED" || (c.status === "PAUSED" && c.counts.sent === 0)),
+                },
+                {
+                  label: "Save remaining as draft",
+                  onSelect: () => saveRemainingDraft.mutate(),
+                  hidden: !can("campaigns.manage") || !(c.counts.sent > 0 && ["SENDING", "PAUSED", "COMPLETED", "CANCELLED"].includes(c.status)),
+                },
                 { label: "Duplicate as new draft", onSelect: () => duplicate.mutate(), hidden: !can("campaigns.manage") },
                 { label: "Retry failed messages", onSelect: () => act.mutate("retry-failed"), hidden: !(can("campaigns.control") && c.counts.failed > 0 && ["SENDING", "PAUSED"].includes(c.status)) },
                 {
@@ -425,7 +599,7 @@ export function CampaignDetailPage() {
               )}
             </div>
             <div className="flex items-center gap-2">
-              {can("settings.manage") && mailbox.data?.data.imap.configured && (
+              {(can("settings.manage") || can("campaigns.control")) && mailbox.data?.data.imap.configured && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -515,6 +689,7 @@ export function CampaignDetailPage() {
                 { label: "Submitted", value: c.approvalRequestedAt ? `${formatDateTime(c.approvalRequestedAt)}${c.approvalRequestedBy ? ` by ${c.approvalRequestedBy.name}` : ""}` : "—" },
                 { label: "Approved", value: c.approvedAt ? `${formatDateTime(c.approvedAt)}${c.approvedBy ? ` by ${c.approvedBy.name}` : ""}` : "—" },
                 { label: "Started", value: formatDateTime(c.startedAt) },
+                { label: "Next scheduled send", value: c.nextScheduledAt ? formatDateTime(c.nextScheduledAt) : "—" },
                 { label: c.status === "CANCELLED" ? "Cancelled" : "Completed", value: formatDateTime(c.status === "CANCELLED" ? c.cancelledAt : c.completedAt) },
               ]}
             />
@@ -558,16 +733,21 @@ export function CampaignDetailPage() {
         description={r && `A founder will review it before it can send: ${plural(r.ready, "recipient")} ready${r.total - r.ready ? `, ${num(r.total - r.ready)} will be skipped` : ""}.`}
         confirmLabel="Submit"
       />
-      <ConfirmDialog
-        open={dialog === "start"}
-        onClose={() => setDialog(null)}
-        onConfirm={() => act.mutate("start")}
-        loading={act.isPending}
-        tone="primary"
-        title={`Start sending to ${plural(c.counts.pending, "recipient")}?`}
-        description={`Emails send from ${c.fromEmail ?? "the mailbox"} at ${effectiveRate} emails/minute (300/24h per-mailbox safety limit). Sending continues automatically until all recipients are reached, and you can pause at any time.`}
-        confirmLabel="Start sending"
-      />
+      {dialog === "start" && (
+        <StartSendingDialog
+          campaign={c}
+          effectiveRate={effectiveRate}
+          onClose={() => setDialog(null)}
+          onDone={refresh}
+        />
+      )}
+      {dialog === "schedule" && (
+        <EditRemainingScheduleDialog
+          campaign={c}
+          onClose={() => setDialog(null)}
+          onDone={refresh}
+        />
+      )}
       <ConfirmDialog
         open={dialog === "cancel"}
         onClose={() => setDialog(null)}

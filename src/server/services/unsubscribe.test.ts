@@ -73,4 +73,48 @@ describe("Unsubscribe footer & opt-out flow", () => {
       server.close();
     }
   });
+
+  it("recognizes an RFC 8058 one-click POST and records it as one-click", async () => {
+    const sendId = "send-one-click-1";
+    const token = unsubscribeToken(sendId);
+
+    vi.spyOn(prisma.send, "findUnique").mockResolvedValue({
+      id: sendId,
+      campaignId: "camp-1",
+      email: "guest@hotel.com",
+      unsubscribedAt: null,
+      campaign: { fromName: "Frank Lopes" },
+    } as any);
+    vi.spyOn(prisma, "$transaction").mockResolvedValue([] as any);
+    vi.spyOn(prisma.send, "update").mockResolvedValue({} as any);
+    vi.spyOn(prisma.sendEvent, "create").mockResolvedValue({} as any);
+    vi.spyOn(prisma.suppressionEntry, "upsert").mockResolvedValue({} as any);
+    vi.spyOn(prisma.auditLog, "create").mockResolvedValue({} as any);
+
+    const app = express();
+    app.use(express.urlencoded({ extended: false }));
+    app.use(publicRouter);
+    const server = app.listen(0);
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/u/${token}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "list-unsubscribe": "One-Click",
+        },
+        body: "",
+      });
+      expect(resp.status).toBe(200);
+      expect(prisma.sendEvent.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            detail: expect.objectContaining({ via: "one-click" }),
+          }),
+        })
+      );
+    } finally {
+      server.close();
+    }
+  });
 });

@@ -27,6 +27,7 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
     // Default safe mocks for count to avoid DB connections in finishIfDone
     vi.spyOn(prisma.send, "count").mockResolvedValue(1);
     vi.spyOn(prisma.campaignRecipientState, "count").mockResolvedValue(1);
+    vi.spyOn(prisma.contact, "findUnique").mockResolvedValue(null);
   });
 
   describe("1. Scheduled Jobs Persistence, Crash Recovery & Concurrency Safety", () => {
@@ -280,14 +281,17 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
     it("falls back to recipient email when reply headers contain unknown messageId", async () => {
       const recipientEmail = "owner@boutiquehotel.com";
 
-      vi.spyOn(prisma.send, "findMany").mockResolvedValue([]); // No direct messageId match in DB
-      vi.spyOn(prisma.send, "findFirst").mockResolvedValue({
-        id: "send-fallback-1",
-        campaignId: "camp-fallback",
-        email: recipientEmail,
-        status: "SENT",
-        repliedAt: null,
-      } as any);
+      vi.spyOn(prisma.send, "findMany")
+        .mockResolvedValueOnce([]) // No direct messageId match in DB
+        .mockResolvedValueOnce([
+          {
+            id: "send-fallback-1",
+            campaignId: "camp-fallback",
+            email: recipientEmail,
+            status: "SENT",
+            repliedAt: null,
+          } as any,
+        ]);
 
       vi.spyOn(prisma.sendEvent, "findFirst").mockResolvedValue(null);
 

@@ -9,6 +9,7 @@ import { AppError } from "../middleware/error-handler.js";
 import { assertListAccessible } from "../lib/resource-visibility.js";
 import { extractEmails, likelyTypo, suggestEmailFix } from "./email-cells.js";
 import { inferPersonaFromTitle, inferSegmentFromCompany, normalizeContactPersona, normalizeHotelSegment } from "./classification.js";
+import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
   ALL_SHEETS,
   COALESCABLE_TARGETS,
@@ -734,6 +735,29 @@ export async function runImport(args: {
     { timeout: 120_000, maxWait: 10_000 }
   );
 
+  // Trigger non-blocking background verification for new, unverified, or stale contacts
+  let verificationPending = 0;
+  if (emails.length > 0) {
+    const contactsToCheck: Array<{
+      id: string;
+      email: string;
+      emailVerificationStatus: "VALID" | "INVALID" | "RISKY" | "UNKNOWN" | null;
+      emailVerifiedAt: Date | null;
+    }> = [];
+    for (let i = 0; i < emails.length; i += 1000) {
+      const batch = await prisma.contact.findMany({
+        where: { email: { in: emails.slice(i, i + 1000) } },
+        select: { id: true, email: true, emailVerificationStatus: true, emailVerifiedAt: true },
+      });
+      for (const c of batch) {
+        if (!c.emailVerificationStatus || isVerificationStale(c.emailVerifiedAt)) {
+          contactsToCheck.push(c);
+        }
+      }
+    }
+    verificationPending = enqueueContactVerification(contactsToCheck);
+  }
+
   return {
     id: result.id,
     fileName: result.fileName,
@@ -746,5 +770,6 @@ export async function runImport(args: {
     list,
     errors,
     suppressedInFile,
+    verificationPending,
   };
 }

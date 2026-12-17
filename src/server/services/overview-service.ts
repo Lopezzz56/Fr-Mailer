@@ -721,13 +721,16 @@ export async function getOverviewData(filters: OverviewFilterQuery = { dateRange
     });
   }
 
-  // Delivery exceptions on campaigns
+  // Delivery exceptions on active campaigns only (do not surface historical failures from completed/cancelled campaigns)
   const issueByCampaign = new Map<string, { failed: number; unknown: number }>();
-  if (matchingCampaignIds.length > 0) {
+  const activeExceptionIds = allMatchingCampaigns
+    .filter((c) => ["SENDING", "PAUSED", "APPROVED"].includes(c.status))
+    .map((c) => c.id);
+  if (activeExceptionIds.length > 0) {
     const attention = await prisma.send.groupBy({
       by: ["campaignId", "status"],
       where: {
-        campaignId: { in: matchingCampaignIds },
+        campaignId: { in: activeExceptionIds },
         status: { in: ["FAILED", "UNKNOWN"] },
       },
       _count: { _all: true },

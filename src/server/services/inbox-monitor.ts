@@ -162,11 +162,12 @@ async function applyClassification(message: IncomingMessage, domain: string, mai
       // Extract from email from header
       const fromEmail = message.from.match(/<([^>]+)>/)?.[1] || message.from.trim();
       if (fromEmail) {
-        const recent = await prisma.send.findFirst({
+        const recentMatches = await prisma.send.findMany({
           where: { email: fromEmail, status: "SENT", ...scopeFilter },
           orderBy: { sentAt: "desc" },
+          take: 2,
         });
-        if (recent) targets = [recent];
+        if (recentMatches.length === 1) targets = [recentMatches[0]!];
       }
     }
   }

@@ -3,8 +3,8 @@ import { z } from "zod";
 
 // z.coerce.boolean() treats any non-empty string (including "false") as true
 const envBoolean = z
-  .enum(["true", "false", "1", "0"])
-  .transform((v) => v === "true" || v === "1");
+  .enum(["true", "false", "1", "0", "t", "f", "yes", "no", "on", "off"])
+  .transform((v) => ["true", "1", "t", "yes", "on"].includes(v));
 
 const optionalString = z
   .string()

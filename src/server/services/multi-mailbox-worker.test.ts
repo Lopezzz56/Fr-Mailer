@@ -121,6 +121,7 @@ function setupInMemoryStore(initialNow: number) {
 
   vi.spyOn(prisma.suppressionEntry, "findUnique").mockResolvedValue(null);
   vi.spyOn(prisma.suppressionEntry, "findMany").mockResolvedValue([]);
+  vi.spyOn(prisma.contact, "findUnique").mockResolvedValue(null);
   vi.spyOn(prisma.campaignRecipientState, "count").mockResolvedValue(0);
   vi.spyOn(prisma.campaignRecipientState, "findMany").mockResolvedValue([]);
 
@@ -462,12 +463,29 @@ describe("Multi-Mailbox Worker, Per-Mailbox Budgets & Vercel Wake-up Architectur
       store.addHistoricalSent(300, "camp-a", "mb-a", store.getNow() - 60_000);
       store.addHistoricalSent(50, "camp-b", "mb-b", store.getNow() - 60_000);
 
-      const budgetA = await sentInLast24hForCampaign(store.campaigns[0]!, 300);
-      const budgetB = await sentInLast24hForCampaign(store.campaigns[1]!, 300);
+      const budgetA = await sentInLast24hForCampaign(store.campaigns[0]!, 300, store.getNow());
+      const budgetB = await sentInLast24hForCampaign(store.campaigns[1]!, 300, store.getNow());
       expect(budgetA.sentLast24h).toBe(300);
       expect(budgetA.remainingBudget).toBe(0);
       expect(budgetB.sentLast24h).toBe(50);
       expect(budgetB.remainingBudget).toBe(250);
+    });
+
+    it("pauses and exposes an operational error when follow-up scheduling fails after SMTP success", async () => {
+      const store = setupInMemoryStore(new Date("2026-11-25T12:00:00Z").getTime());
+      store.addMailbox("mb-a", "founderoffice@focusrealm.org", "Founder Office");
+      store.addCampaign("camp-a", "mb-a");
+      store.addPendingSend("send-a-1", "camp-a", "prospect-a@hotel.com", { stepIndex: 0 });
+      vi.spyOn(sequenceService, "onStepSent").mockRejectedValueOnce(new Error("sequence scheduling database failure"));
+
+      const worker = new SendWorker({ dailyLimitPerMailbox: 300, mailboxMaxRatePerMinute: 10, now: store.getNow });
+      expect(await worker.tick()).toBe("worked");
+
+      expect(store.campaigns.find((c) => c.id === "camp-a")?.status).toBe("PAUSED");
+      expect(store.sends.find((s) => s.id === "send-a-1")).toMatchObject({
+        status: "SENT",
+        lastError: expect.stringContaining("Follow-up scheduling failed"),
+      });
     });
   });
 

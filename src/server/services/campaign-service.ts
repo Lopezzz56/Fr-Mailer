@@ -27,6 +27,13 @@ import { unsubscribeHeaders, unsubscribeUrl, withFooter } from "./unsubscribe.js
 
 import { selectTemplateForRecipient, type EligibleTemplate, type SelectionRule } from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
+import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
+import {
+  DEFAULT_ALLOWED_DAYS,
+  calculateStepScheduledTime,
+  isAfterEndDate,
+  type CampaignScheduleConfig,
+} from "../../shared/scheduling.js";
 import { downloadTemplateAttachment, storedAttachments, type StoredTemplateAttachment } from "./template-storage.js";
 
 type Tx = Prisma.TransactionClient;
@@ -164,8 +171,24 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     orderBy: { addedAt: "asc" },
   });
   const emails = members.map((m) => m.contact.email);
-  const suppressions = emails.length ? await db.suppressionEntry.findMany({ where: { email: { in: emails } } }) : [];
+  const [suppressions, bouncedSends] = await Promise.all([
+    emails.length ? db.suppressionEntry.findMany({ where: { email: { in: emails } } }) : Promise.resolve([]),
+    emails.length
+      ? db.send.findMany({
+          where: { email: { in: emails }, bouncedAt: { not: null } },
+          select: { email: true },
+          distinct: ["email"],
+        })
+      : Promise.resolve([]),
+  ]);
   const suppressedBy = new Map(suppressions.filter((s) => !s.expiresAt || s.expiresAt > new Date()).map((s) => [s.email.toLowerCase(), s.reason]));
+  const bouncedEmails = new Set(bouncedSends.map((b) => b.email.toLowerCase()));
+  const staleOrUnverified = members
+    .map((m) => m.contact)
+    .filter((c) => !c.emailVerificationStatus || isVerificationStale(c.emailVerifiedAt));
+  if (staleOrUnverified.length > 0) {
+    enqueueContactVerification(staleOrUnverified);
+  }
 
   const selectionContext = {
     templates: eligibleTemplates,
@@ -184,6 +207,10 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       templateErrors,
       missingFields: [],
       suppressed: [],
+      invalid: [],
+      risky: [],
+      unknown: [],
+      verificationCounts: { valid: 0, invalid: 0, risky: 0, unknown: 0, pending: 0 },
       issueCount: 0,
       sample: [],
       templateBreakdown: [],
@@ -195,12 +222,46 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
   };
 
   for (const { contact } of members) {
-    const reason = suppressedBy.get(contact.email.toLowerCase());
+    const emailLower = contact.email.toLowerCase();
+    const reason = suppressedBy.get(emailLower);
     if (reason) {
       const label = `Suppressed: ${SUPPRESSION_REASON_LABELS[reason]}`;
       work.review.suppressed.push({ email: contact.email, contactId: contact.id, reason: label });
       work.skipped.push({ contactId: contact.id, email: contact.email, reason: label });
+      if (reason === "HARD_BOUNCE") work.review.verificationCounts!.invalid++;
       continue;
+    }
+
+    const isPendingVerification = !contact.emailVerificationStatus || isVerificationStale(contact.emailVerifiedAt);
+    const vStatus = bouncedEmails.has(emailLower)
+      ? "INVALID"
+      : isPendingVerification
+      ? "PENDING"
+      : contact.emailVerificationStatus!;
+    const vReason = bouncedEmails.has(emailLower)
+      ? "Previous hard bounce"
+      : isPendingVerification
+      ? "Pending email verification (rechecking in background)"
+      : (contact.emailVerificationReason ?? "Verification status unknown");
+
+    if (vStatus === "VALID") work.review.verificationCounts!.valid++;
+    else if (vStatus === "INVALID") work.review.verificationCounts!.invalid++;
+    else if (vStatus === "RISKY") work.review.verificationCounts!.risky++;
+    else if (vStatus === "PENDING") work.review.verificationCounts!.pending = (work.review.verificationCounts!.pending ?? 0) + 1;
+    else work.review.verificationCounts!.unknown++;
+
+    if (vStatus === "INVALID") {
+      const label = `Invalid email: ${vReason}`;
+      work.review.invalid!.push({ email: contact.email, contactId: contact.id, reason: vReason });
+      work.skipped.push({ contactId: contact.id, email: contact.email, reason: label });
+      continue;
+    }
+    if (vStatus === "RISKY") {
+      work.review.risky!.push({ email: contact.email, contactId: contact.id, reason: vReason });
+      work.review.issueCount++;
+    } else if (vStatus === "UNKNOWN" || vStatus === "PENDING") {
+      work.review.unknown!.push({ email: contact.email, contactId: contact.id, reason: vReason });
+      work.review.issueCount++;
     }
 
     const selection = selectTemplateForRecipient(
@@ -378,6 +439,204 @@ export async function withdrawApproval(req: Request, id: string, note?: string) 
   });
 }
 
+/**
+ * Returns an APPROVED or PAUSED campaign back to DRAFT in place when zero emails have been sent.
+ * Removes materialized unsent Send rows so templates, rules, or lists can be edited safely.
+ */
+export async function returnCampaignToDraft(req: Request, id: string) {
+  const campaign = await getCampaignOr404(id);
+  if (!["APPROVED", "PAUSED"].includes(campaign.status)) {
+    throw AppError.conflict("INVALID_STATUS", "Only approved or paused campaigns can return directly to draft.");
+  }
+
+  const sentCount = await prisma.send.count({
+    where: { campaignId: id, status: "SENT" },
+  });
+  if (sentCount > 0) {
+    throw AppError.conflict(
+      "ALREADY_SENT",
+      "Some emails have already been sent. Use \"Save remaining as draft\" to edit templates or recipients without losing sent history."
+    );
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.campaignRecipientState.deleteMany({ where: { campaignId: id } });
+    await tx.send.deleteMany({ where: { campaignId: id } });
+    await transition(
+      tx,
+      id,
+      ["APPROVED", "PAUSED"],
+      {
+        status: "DRAFT",
+        approvedAt: null,
+        approvedById: null,
+        approvalRequestedAt: null,
+        approvalRequestedById: null,
+        startedAt: null,
+        pausedReason: null,
+        subject: null,
+        bodyHtml: null,
+        bodyText: null,
+        contentHash: null,
+      },
+      "This campaign changed state; refresh and try again."
+    );
+    await audit(req, { action: "campaign.return_to_draft", entityType: "Campaign", entityId: id, metadata: { fromStatus: campaign.status } }, tx);
+  });
+}
+
+/**
+ * Clones a started/paused/completed/cancelled campaign into a new DRAFT campaign containing
+ * only contacts that have not yet been sent, replied, bounced, or unsubscribed.
+ */
+export async function saveRemainingAsDraft(req: Request, id: string): Promise<string> {
+  const source = await prisma.campaign.findUnique({
+    where: { id },
+    include: {
+      contactList: {
+        include: { members: { include: { contact: { select: { id: true, email: true } } } } },
+      },
+      campaignTemplates: true,
+      rules: true,
+      sequenceSteps: { orderBy: { stepIndex: "asc" } },
+      recipientOverrides: true,
+    },
+  });
+  if (!source) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
+  if (!["SENDING", "PAUSED", "COMPLETED", "CANCELLED"].includes(source.status)) {
+    throw AppError.conflict("INVALID_STATUS", "Save remaining as draft is only available once a campaign has started.");
+  }
+
+  const excludedSends = await prisma.send.findMany({
+    where: {
+      campaignId: id,
+      OR: [
+        { status: "SENT" },
+        { repliedAt: { not: null } },
+        { bouncedAt: { not: null } },
+        { unsubscribedAt: { not: null } },
+      ],
+    },
+    select: { email: true },
+  });
+  const excludedEmails = new Set(excludedSends.map((s) => s.email.toLowerCase()));
+
+  const remainingContactIds = source.contactList.members
+    .filter((m) => !excludedEmails.has(m.contact.email.toLowerCase()))
+    .map((m) => m.contactId);
+
+  if (remainingContactIds.length === 0) {
+    throw AppError.badRequest(
+      "NO_REMAINING_RECIPIENTS",
+      "All recipients in this campaign have already been sent to or resolved."
+    );
+  }
+  const remainingContactIdSet = new Set(remainingContactIds);
+
+  const uniqueSuffix = `Remaining ${new Date().toISOString().slice(5, 16).replace("T", " ")} (${Math.random().toString(36).slice(2, 5)})`;
+
+  return prisma.$transaction(async (tx) => {
+    const newList = await tx.contactList.create({
+      data: {
+        name: `${source.contactList.name} (${uniqueSuffix})`.slice(0, 120),
+        description: source.contactList.description,
+        isShared: source.contactList.isShared,
+        createdById: req.user!.id,
+      },
+    });
+    await tx.listMembership.createMany({
+      data: remainingContactIds.map((contactId) => ({ contactListId: newList.id, contactId })),
+      skipDuplicates: true,
+    });
+
+    const newCampaign = await tx.campaign.create({
+      data: {
+        name: `${source.name} (${uniqueSuffix})`.slice(0, 120),
+        description: source.description,
+        outreachType: source.outreachType,
+        templateId: source.templateId,
+        contactListId: newList.id,
+        fromName: source.fromName,
+        fromEmail: source.fromEmail,
+        mailboxId: source.mailboxId,
+        replyTo: source.replyTo,
+        sendRatePerMinute: source.sendRatePerMinute,
+        automationMode: source.automationMode,
+        createdById: req.user!.id,
+      },
+    });
+
+    if (source.campaignTemplates.length > 0) {
+      await tx.campaignTemplate.createMany({
+        data: source.campaignTemplates.map((ct) => ({
+          campaignId: newCampaign.id,
+          templateId: ct.templateId,
+          isFallback: ct.isFallback,
+          priority: ct.priority,
+        })),
+      });
+    }
+    if (source.rules.length > 0) {
+      await tx.campaignRule.createMany({
+        data: source.rules.map((r) => ({
+          campaignId: newCampaign.id,
+          templateId: r.templateId,
+          priority: r.priority,
+          hotelSegment: r.hotelSegment,
+          contactPersona: r.contactPersona,
+          city: r.city,
+          requiresVerified: r.requiresVerified,
+          minConfidence: r.minConfidence,
+          description: r.description,
+        })),
+      });
+    }
+    if (source.sequenceSteps.length > 0) {
+      await tx.campaignSequenceStep.createMany({
+        data: source.sequenceSteps.map((s) => ({
+          campaignId: newCampaign.id,
+          stepIndex: s.stepIndex,
+          purpose: s.purpose,
+          delayDays: s.delayDays,
+          delayBusinessDaysOnly: s.delayBusinessDaysOnly,
+          subjectMode: s.subjectMode,
+          customSubject: s.customSubject,
+          templateId: s.templateId,
+          promptInstructions: s.promptInstructions,
+        })),
+      });
+    }
+    const remainingOverrides = source.recipientOverrides.filter((o) => remainingContactIdSet.has(o.contactId));
+    if (remainingOverrides.length > 0) {
+      await tx.campaignRecipientOverride.createMany({
+        data: remainingOverrides.map((o) => ({
+          campaignId: newCampaign.id,
+          contactId: o.contactId,
+          templateId: o.templateId,
+          customSubject: o.customSubject,
+          customBodyHtml: o.customBodyHtml,
+          customBodyText: o.customBodyText,
+          isCustom: o.isCustom,
+          reason: o.reason,
+        })),
+      });
+    }
+
+    await audit(
+      req,
+      {
+        action: "campaign.save_remaining_draft",
+        entityType: "Campaign",
+        entityId: newCampaign.id,
+        metadata: { sourceCampaignId: id, remainingCount: remainingContactIds.length },
+      },
+      tx
+    );
+
+    return newCampaign.id;
+  });
+}
+
 export async function approveCampaign(req: Request, id: string, seen: { contentHash: string; ready: number }) {
   const user = req.user!;
   const campaignOwner = await prisma.campaign.findUnique({
@@ -512,13 +771,178 @@ async function requireCampaignMailbox(id: string): Promise<void> {
   }
 }
 
-export async function startCampaign(req: Request, id: string) {
+export async function startCampaign(req: Request, id: string, scheduleConfig?: CampaignScheduleConfig) {
   const blocker = liveSendingBlocker();
   if (blocker) throw AppError.conflict("LIVE_SENDING_LOCKED", blocker);
   await requireCampaignMailbox(id);
   await prisma.$transaction(async (tx) => {
-    await transition(tx, id, ["APPROVED"], { status: "SENDING", startedAt: new Date(), pausedReason: null }, "Only approved campaigns can be started.");
-    await audit(req, { action: "campaign.start", entityType: "Campaign", entityId: id }, tx);
+    const now = new Date();
+    const initialAt = scheduleConfig?.initialSendAt ? new Date(scheduleConfig.initialSendAt) : now;
+    await transition(
+      tx,
+      id,
+      ["APPROVED"],
+      {
+        status: "SENDING",
+        startedAt: now,
+        pausedReason: null,
+        ...(scheduleConfig ? { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue } : {}),
+      },
+      "Only approved campaigns can be started."
+    );
+
+    if (scheduleConfig) {
+      await tx.send.updateMany({
+        where: { campaignId: id, stepIndex: 0, status: "PENDING" },
+        data: { scheduledFor: initialAt },
+      });
+      await tx.campaignRecipientState.updateMany({
+        where: { campaignId: id, state: "PENDING_INITIAL" },
+        data: { nextActionAt: initialAt },
+      });
+      for (const step of scheduleConfig.steps) {
+        await tx.campaignSequenceStep.updateMany({
+          where: { campaignId: id, stepIndex: step.stepIndex },
+          data: { delayDays: step.delayDays, delayBusinessDaysOnly: step.delayBusinessDaysOnly },
+        });
+      }
+    }
+
+    await audit(
+      req,
+      {
+        action: "campaign.start",
+        entityType: "Campaign",
+        entityId: id,
+        metadata: scheduleConfig ? { scheduledFor: initialAt.toISOString(), timezone: scheduleConfig.timezone } : {},
+      },
+      tx
+    );
+  });
+}
+
+export async function rescheduleRemainingCampaign(req: Request, id: string, scheduleConfig: CampaignScheduleConfig) {
+  const campaign = await getCampaignOr404(id);
+  if (!["APPROVED", "SENDING", "PAUSED"].includes(campaign.status)) {
+    throw AppError.conflict("INVALID_STATUS", "Only approved, sending, or paused campaigns can have remaining sends rescheduled.");
+  }
+
+  return prisma.$transaction(async (tx) => {
+    await tx.campaign.update({
+      where: { id },
+      data: { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue },
+    });
+
+    for (const step of scheduleConfig.steps) {
+      await tx.campaignSequenceStep.updateMany({
+        where: { campaignId: id, stepIndex: step.stepIndex },
+        data: { delayDays: step.delayDays, delayBusinessDaysOnly: step.delayBusinessDaysOnly },
+      });
+    }
+
+    let updatedInitial = 0;
+    let updatedFollowUps = 0;
+    let cancelledPastEndDate = 0;
+
+    if (scheduleConfig.initialSendAt) {
+      const initialAt = new Date(scheduleConfig.initialSendAt);
+      const res = await tx.send.updateMany({
+        where: { campaignId: id, stepIndex: 0, status: "PENDING" },
+        data: { scheduledFor: initialAt },
+      });
+      updatedInitial = res.count;
+      await tx.campaignRecipientState.updateMany({
+        where: { campaignId: id, state: "PENDING_INITIAL" },
+        data: { nextActionAt: initialAt },
+      });
+    }
+
+    const pendingFollowUps = await tx.send.findMany({
+      where: { campaignId: id, status: "PENDING", stepIndex: { gt: 0 } },
+      select: { id: true, email: true, stepIndex: true },
+    });
+
+    if (pendingFollowUps.length > 0) {
+      const [states, priorSent, seqSteps] = await Promise.all([
+        tx.campaignRecipientState.findMany({
+          where: { campaignId: id, email: { in: pendingFollowUps.map((s) => s.email) } },
+          select: { email: true, state: true },
+        }),
+        tx.send.findMany({
+          where: { campaignId: id, status: "SENT", email: { in: pendingFollowUps.map((s) => s.email) } },
+          select: { email: true, stepIndex: true, sentAt: true, messageId: true },
+        }),
+        tx.campaignSequenceStep.findMany({
+          where: { campaignId: id },
+          select: { stepIndex: true, delayDays: true, delayBusinessDaysOnly: true },
+        }),
+      ]);
+
+      const stateByEmail = new Map(states.map((s) => [s.email.toLowerCase(), s.state]));
+      const sentByKey = new Map(priorSent.map((s) => [`${s.email.toLowerCase()}:${s.stepIndex}`, s]));
+      const seqByIndex = new Map(seqSteps.map((s) => [s.stepIndex, s]));
+      const blockedStates = new Set(["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED", "COMPLETED"]);
+
+      for (const send of pendingFollowUps) {
+        const emailLower = send.email.toLowerCase();
+        const rState = stateByEmail.get(emailLower);
+        if (rState && blockedStates.has(rState)) continue;
+
+        const prev = sentByKey.get(`${emailLower}:${send.stepIndex - 1}`);
+        if (!prev?.sentAt) continue;
+
+        const stepCfg = scheduleConfig.steps.find((s) => s.stepIndex === send.stepIndex);
+        const seqStep = seqByIndex.get(send.stepIndex);
+        const nextAt = calculateStepScheduledTime({
+          baseDate: prev.sentAt,
+          delayDays: stepCfg?.delayDays ?? seqStep?.delayDays ?? 3,
+          delayBusinessDaysOnly: stepCfg?.delayBusinessDaysOnly ?? seqStep?.delayBusinessDaysOnly ?? true,
+          preferredTime: stepCfg?.preferredTime ?? "10:00",
+          allowedDays: stepCfg?.allowedDays ?? DEFAULT_ALLOWED_DAYS,
+          timezone: scheduleConfig.timezone,
+        });
+
+        if (isAfterEndDate(nextAt, scheduleConfig.endDate, scheduleConfig.timezone)) {
+          await tx.send.update({
+            where: { id: send.id },
+            data: { status: "CANCELLED", skipReason: "After sequence end date" },
+          });
+          await tx.campaignRecipientState.updateMany({
+            where: { campaignId: id, email: send.email, state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] } },
+            data: { state: "COMPLETED", nextActionAt: null, nextStepIndex: null },
+          });
+          cancelledPastEndDate++;
+        } else {
+          await tx.send.update({
+            where: { id: send.id },
+            data: { scheduledFor: nextAt },
+          });
+          await tx.campaignRecipientState.updateMany({
+            where: { campaignId: id, email: send.email, state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] } },
+            data: { nextActionAt: nextAt },
+          });
+          updatedFollowUps++;
+        }
+      }
+    }
+
+    await audit(
+      req,
+      {
+        action: "campaign.reschedule",
+        entityType: "Campaign",
+        entityId: id,
+        metadata: {
+          timezone: scheduleConfig.timezone,
+          updatedInitial,
+          updatedFollowUps,
+          cancelledPastEndDate,
+        },
+      },
+      tx
+    );
+
+    return { updatedInitial, updatedFollowUps, cancelledPastEndDate };
   });
 }
 

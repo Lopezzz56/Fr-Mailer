@@ -18,11 +18,15 @@ import {
   resolveUnknown,
   resumeCampaign,
   retryFailed,
+  returnCampaignToDraft,
   reviewCampaign,
+  saveRemainingAsDraft,
   sendTest,
   startCampaign,
+  rescheduleRemainingCampaign,
   withdrawApproval,
 } from "../services/campaign-service.js";
+import { CampaignScheduleConfigSchema } from "../../shared/scheduling.js";
 import { sentInLast24hForCampaign } from "../services/send-worker.js";
 import { kickBackground } from "../services/background.js";
 import { getPersonalMailboxStatus } from "../services/personal-mailbox.js";
@@ -416,7 +420,7 @@ router.post(
         include: { accessList: true },
       });
       if (!mailbox) throw AppError.notFound("MAILBOX_NOT_FOUND", "Mailbox not found.");
-      const hasAccess = req.user!.role === "FOUNDER" || mailbox.accessList.some((a) => a.userId === req.user!.id);
+      const hasAccess = req.user!.role === "FOUNDER" || req.user!.role === "FOUNDER_OFFICE" || mailbox.accessList.some((a) => a.userId === req.user!.id);
       if (!hasAccess) {
         throw AppError.forbidden("MAILBOX_ACCESS_DENIED", "You are not authorized to send through this mailbox.");
       }
@@ -595,7 +599,7 @@ router.patch(
             include: { accessList: true },
           });
           if (!mailbox) throw AppError.notFound("MAILBOX_NOT_FOUND", "Mailbox not found.");
-          const hasAccess = req.user!.role === "FOUNDER" || mailbox.accessList.some((a) => a.userId === req.user!.id);
+          const hasAccess = req.user!.role === "FOUNDER" || req.user!.role === "FOUNDER_OFFICE" || mailbox.accessList.some((a) => a.userId === req.user!.id);
           if (!hasAccess) {
             throw AppError.forbidden("MAILBOX_ACCESS_DENIED", "You are not authorized to send through this mailbox.");
           }
@@ -1281,9 +1285,31 @@ router.post(
       throw AppError.forbidden("SEND_APPROVAL_REQUIRED", "Sending requires approval from Founder Office or explicit sending permission.");
     }
 
-    await startCampaign(req, id);
-    kickBackground();
+    const parsedBody = req.body && typeof req.body === "object" && "scheduleConfig" in req.body && req.body.scheduleConfig
+      ? CampaignScheduleConfigSchema.parse(req.body.scheduleConfig)
+      : undefined;
+
+    await startCampaign(req, id, parsedBody);
+    const shouldKickNow = !parsedBody?.initialSendAt || new Date(parsedBody.initialSendAt) <= new Date();
+    if (shouldKickNow) kickBackground();
     ok(res, await loadDetail(id, user, "VIEW"));
+  })
+);
+
+router.post(
+  "/:id/schedule",
+  control(async (req, id) => {
+    const scheduleConfig = CampaignScheduleConfigSchema.parse(req.body?.scheduleConfig ?? req.body);
+    const result = await rescheduleRemainingCampaign(req, id, scheduleConfig);
+    const hasDueNow = await prisma.send.count({
+      where: {
+        campaignId: id,
+        status: "PENDING",
+        OR: [{ scheduledFor: null }, { scheduledFor: { lte: new Date() } }],
+      },
+    });
+    if (hasDueNow > 0) kickBackground();
+    return result;
   })
 );
 
@@ -1291,6 +1317,28 @@ router.post("/:id/pause", control((req, id) => pauseCampaign(req, id)));
 router.post("/:id/resume", control(async (req, id) => { await resumeCampaign(req, id); kickBackground(); }));
 router.post("/:id/cancel", control(cancelCampaign));
 router.post("/:id/retry-failed", control(async (req, id) => { await retryFailed(req, id); kickBackground(); }));
+
+router.post(
+  "/:id/return-to-draft",
+  requirePermission("campaigns.manage"),
+  asyncHandler(async (req, res) => {
+    const id = IdSchema.parse(req.params.id);
+    await loadDetail(id, req.user!, "EDIT");
+    await returnCampaignToDraft(req, id);
+    ok(res, await loadDetail(id, req.user!, "VIEW"));
+  })
+);
+
+router.post(
+  "/:id/save-remaining-draft",
+  requirePermission("campaigns.manage"),
+  asyncHandler(async (req, res) => {
+    const id = IdSchema.parse(req.params.id);
+    await loadDetail(id, req.user!, "VIEW");
+    const newId = await saveRemainingAsDraft(req, id);
+    ok(res, await loadDetail(newId, req.user!, "VIEW"), 201);
+  })
+);
 
 router.post(
   "/:id/sends/:sendId/resolve",
@@ -1671,10 +1719,10 @@ router.put(
 
 router.post(
   "/:id/sends/:sendId/approve",
-  requirePermission("campaigns.control"),
+  requirePermission("campaigns.approve"),
   asyncHandler(async (req, res) => {
     const campaignId = IdSchema.parse(req.params.id);
-    await loadDetail(campaignId, req.user!, "EDIT");
+    await loadDetail(campaignId, req.user!, "VIEW");
     const sendId = IdSchema.parse(req.params.sendId);
     await approveFollowUpSend(campaignId, sendId);
     await audit(req, { action: "campaign.followup.approve", entityType: "Send", entityId: sendId, metadata: { campaignId } });
@@ -1684,10 +1732,10 @@ router.post(
 
 router.post(
   "/:id/sends/approve-all",
-  requirePermission("campaigns.control"),
+  requirePermission("campaigns.approve"),
   asyncHandler(async (req, res) => {
     const campaignId = IdSchema.parse(req.params.id);
-    await loadDetail(campaignId, req.user!, "EDIT");
+    await loadDetail(campaignId, req.user!, "VIEW");
     const count = await approveAllPendingFollowUps(campaignId);
     await audit(req, { action: "campaign.followup.approve_all", entityType: "Campaign", entityId: campaignId, metadata: { count } });
     ok(res, { approvedCount: count });

@@ -80,6 +80,9 @@ export async function toContactDtos(rows: ContactRow[], userId?: string): Promis
       contactPersona: c.contactPersona,
       contactPersonaConfidence: c.contactPersonaConfidence,
       contactPersonaStatus: c.contactPersonaStatus,
+      emailVerificationStatus: c.emailVerificationStatus ?? null,
+      emailVerificationReason: c.emailVerificationReason ?? null,
+      emailVerifiedAt: iso(c.emailVerifiedAt),
       customFields: asStringRecord(c.customFields),
       source: c.source,
       importedAt: c.importedAt.toISOString(),
@@ -387,6 +390,12 @@ export async function toCampaignDetail(c: CampaignRow): Promise<CampaignDetailDt
     updatedAt: r.updatedAt.toISOString(),
   }));
 
+  const nextPendingSend = await prisma.send.findFirst({
+    where: { campaignId: c.id, status: "PENDING" },
+    orderBy: [{ scheduledFor: "asc" }, { createdAt: "asc" }],
+    select: { scheduledFor: true },
+  });
+
   return {
     ...toCampaignSummary(c, counts),
     description: c.description,
@@ -400,6 +409,8 @@ export async function toCampaignDetail(c: CampaignRow): Promise<CampaignDetailDt
     snapshot: c.subject && c.bodyHtml ? { subject: c.subject, bodyHtml: c.bodyHtml, bodyText: c.bodyText } : null,
     liveSendingBlocker: liveSendingBlocker(),
     automationMode: c.automationMode,
+    scheduleConfig: (c.scheduleConfig as any) ?? null,
+    nextScheduledAt: nextPendingSend?.scheduledFor ? nextPendingSend.scheduledFor.toISOString() : null,
     sequenceSteps: c.sequenceSteps.map((st) => ({
       id: st.id,
       campaignId: st.campaignId,

@@ -9,6 +9,7 @@ import type {
   CampaignStatus,
   CampaignSummaryDto,
   ContactDto,
+  ContactVerificationSummaryDto,
   ContactListDto,
   ConversationStatus,
   EnrichmentDto,
@@ -21,6 +22,8 @@ import type {
   WorkspaceQueueDto,
   TemplateAnalyticsQuery,
   OverviewFilterQuery,
+  FounderOfficeQueueDto,
+  FounderOfficeQueueFilterQuery,
   CampaignAnalyticsSummaryDto,
   NotificationItemDto,
 } from "@shared/types";
@@ -30,6 +33,7 @@ import type { WriterContextDto } from "@shared/template-writer";
 export const keys = {
   overview: ["overview"] as const,
   overviewFiltered: (p: Record<string, unknown> = {}) => ["overview", p] as const,
+  founderOfficeQueue: (p: Record<string, unknown> = {}) => ["overview", "founder-office-queue", p] as const,
   workQueue: ["workspace", "work-queue"] as const,
   contacts: (p: Record<string, unknown>) => ["contacts", p] as const,
   contact: (id: string) => ["contacts", "detail", id] as const,
@@ -84,11 +88,25 @@ export const useWorkspaceQueue = () =>
     refetchInterval: 30_000,
   });
 
+export const useFounderOfficeQueue = (p: FounderOfficeQueueFilterQuery = { days: "7" }) =>
+  useQuery({
+    queryKey: keys.founderOfficeQueue(p as Record<string, unknown>),
+    queryFn: () => api.get<FounderOfficeQueueDto>(`/api/overview/founder-office-queue${qs(p)}`),
+    refetchInterval: 30_000,
+  });
+
 export const useContacts = (p: { page: number; search: string; listId?: string; filter?: string }) =>
   useQuery({
     queryKey: keys.contacts(p),
     queryFn: () => api.get<ContactDto[]>(`/api/contacts${qs({ page: p.page, pageSize: 25, search: p.search, listId: p.listId, filter: p.filter })}`),
     placeholderData: keepPreviousData,
+  });
+
+export const useContactVerificationSummary = (listId?: string) =>
+  useQuery({
+    queryKey: ["contacts", "verification-summary", listId ?? "all"] as const,
+    queryFn: () => api.get<ContactVerificationSummaryDto>(`/api/contacts/verification-summary${qs({ listId })}`),
+    refetchInterval: (query) => ((query.state.data?.data.pending ?? 0) > 0 ? 3_000 : false),
   });
 
 export const useContact = (id: string | null) =>

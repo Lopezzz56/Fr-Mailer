@@ -1,19 +1,19 @@
 // Contacts table with search, selection, bulk actions and detail drawer (used on Contacts and List pages)
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { Users } from "lucide-react";
+import { Loader2, Users } from "lucide-react";
 import { api, errorMessage } from "../../lib/api";
-import { useContacts, useInvalidate } from "../../lib/queries";
+import { useContactVerificationSummary, useContacts, useInvalidate } from "../../lib/queries";
 import { useDebounced } from "../../lib/hooks";
 import { useAuth } from "../../lib/auth";
-import { contactName, plural, timeAgo } from "../../lib/format";
+import { contactName, num, plural, timeAgo } from "../../lib/format";
 import { Card } from "../ui/Card";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { SearchInput } from "../ui/Field";
 import { DataTable, Pagination, type Column } from "../ui/DataTable";
 import { FilterChips } from "../ui/Navigation";
-import { EmptyState, ErrorState } from "../ui/Feedback";
+import { Callout, EmptyState, ErrorState } from "../ui/Feedback";
 import { ConfirmDialog } from "../ui/Overlay";
 import { useToast } from "../ui/Toast";
 import { ContactDrawer } from "./ContactDrawer";
@@ -32,13 +32,40 @@ export function ContactsTable({ listId, listName, emptyAction }: { listId?: stri
   const toast = useToast();
   const invalidate = useInvalidate();
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<"all" | "no_list" | "suppressed">("all");
+  const [filter, setFilter] = useState<"all" | "no_list" | "suppressed" | "valid" | "invalid" | "risky" | "unknown" | "unverified">("all");
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [openId, setOpenId] = useState<string | null>(null);
   const [dialog, setDialog] = useState<null | "add" | "remove" | "delete">(null);
   const contacts = useContacts({ page, search: useDebounced(search), listId, filter: filter === "all" ? undefined : filter });
+  const summaryQuery = useContactVerificationSummary(listId);
+  const summary = summaryQuery.data?.data;
+  const prevPendingRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (summary && prevPendingRef.current !== undefined && prevPendingRef.current !== summary.pending) {
+      void invalidate("contacts");
+    }
+    prevPendingRef.current = summary?.pending;
+  }, [summary?.pending]); // eslint-disable-line react-hooks/exhaustive-deps
   const ids = [...selected];
+
+  const verifyContacts = useMutation({
+    mutationFn: (targetIds?: string[]) =>
+      api.post<{ verified: number; counts: { VALID: number; INVALID: number; RISKY: number; UNKNOWN: number } }>(
+        "/api/contacts/verify",
+        targetIds?.length ? { ids: targetIds, force: true } : { force: false }
+      ),
+    onSuccess: (res) => {
+      void invalidate("contacts", "campaigns");
+      const { VALID, INVALID, RISKY, UNKNOWN } = res.data.counts;
+      toast.success(
+        `Verified ${plural(res.data.verified, "contact")}`,
+        `${VALID} valid · ${INVALID} invalid · ${RISKY} risky · ${UNKNOWN} unknown`
+      );
+      setSelected(new Set());
+    },
+    onError: (err) => toast.error("Verification failed", errorMessage(err)),
+  });
 
   const removeFromList = useMutation({
     mutationFn: () => api.post(`/api/lists/${listId}/members/remove`, { contactIds: ids }),
@@ -153,6 +180,24 @@ export function ContactsTable({ listId, listName, emptyAction }: { listId?: stri
         ),
     },
     {
+      key: "verification",
+      header: "Email Status",
+      cell: (c) => {
+        const st = c.emailVerificationStatus;
+        const title = c.emailVerificationReason
+          ? `${c.emailVerificationReason}${c.emailVerifiedAt ? ` (${timeAgo(c.emailVerifiedAt)})` : ""}`
+          : "Not yet verified";
+        if (!st) return <span className="text-xs text-ink-faint" title={title}>Unverified</span>;
+        const tone = st === "VALID" ? "success" : st === "INVALID" ? "danger" : st === "RISKY" ? "warning" : "neutral";
+        const label = st === "VALID" ? "Valid" : st === "INVALID" ? "Invalid" : st === "RISKY" ? "Risky" : "Unknown";
+        return (
+          <span title={title}>
+            <Badge tone={tone}>{label}</Badge>
+          </span>
+        );
+      },
+    },
+    {
       key: "added",
       header: "Added",
       headerClassName: "hidden sm:table-cell",
@@ -166,31 +211,78 @@ export function ContactsTable({ listId, listName, emptyAction }: { listId?: stri
 
   return (
     <Card>
+      {summary && summary.total > 0 && (
+        <div className="border-b border-line bg-surface-muted/30 px-4 py-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-ink-subtle">Email verification:</span>
+              <Badge tone="success">{num(summary.valid)} Valid</Badge>
+              <Badge tone="danger">{num(summary.invalid)} Invalid</Badge>
+              <Badge tone="warning">{num(summary.risky)} Risky</Badge>
+              <Badge tone="neutral">{num(summary.unknown)} Unknown</Badge>
+              {summary.pending > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-brand/10 px-2.5 py-0.5 text-[11px] font-medium text-brand">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {num(summary.pending)} Pending verification
+                </span>
+              )}
+            </div>
+            {summary.pending === 0 && (summary.invalid > 0 || summary.risky > 0 || summary.unknown > 0) && (
+              <span className="text-[11px] text-ink-subtle">
+                Click any contact to edit email or remove from list
+              </span>
+            )}
+          </div>
+          {listId && (summary.invalid > 0 || summary.pending > 0) && (
+            <Callout tone="warning" title="Some addresses need attention">
+              {summary.invalid > 0
+                ? `${plural(summary.invalid, "invalid address")} will be excluded from campaigns. `
+                : ""}
+              {summary.pending > 0
+                ? `${plural(summary.pending, "address")} ${summary.pending === 1 ? "is" : "are"} still being verified.`
+                : "Filter by Invalid to edit or remove them before launching."}
+            </Callout>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line p-4">
         <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
           <SearchInput value={search} onChange={(v) => { setSearch(v); setPage(1); }} placeholder="Search name, email or company" className="w-full sm:w-72" />
-          {!listId && (
-            <FilterChips
-              label="Filter contacts"
-              value={filter}
-              onChange={(f) => { setFilter(f); setPage(1); }}
-              options={[
-                { key: "all", label: "All" },
-                { key: "no_list", label: "Not in a list" },
-                { key: "suppressed", label: "Suppressed" },
-              ]}
-            />
-          )}
+          <FilterChips
+            label="Filter contacts"
+            value={filter}
+            onChange={(f) => { setFilter(f); setPage(1); }}
+            options={[
+              { key: "all", label: "All" },
+              ...(!listId ? [{ key: "no_list" as const, label: "Not in a list" }] : []),
+              { key: "suppressed", label: "Suppressed" },
+              { key: "valid", label: "Valid" },
+              { key: "invalid", label: "Invalid" },
+              { key: "risky", label: "Risky" },
+              { key: "unknown", label: "Unknown" },
+              { key: "unverified", label: "Pending" },
+            ]}
+          />
         </div>
         {selected.size > 0 && can("contacts.manage") ? (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-[13px] text-ink-muted">{plural(selected.size, "selected", "selected")}</span>
+            <Button size="sm" loading={verifyContacts.isPending} onClick={() => verifyContacts.mutate(ids)}>
+              Verify selected
+            </Button>
             <Button size="sm" onClick={() => setDialog("add")}>Add to list</Button>
             {listId && <Button size="sm" onClick={() => setDialog("remove")}>Remove from list</Button>}
             <Button size="sm" variant="danger-ghost" onClick={() => setDialog("delete")}>Delete</Button>
           </div>
         ) : (
-          total !== undefined && <span className="tabular text-[13px] text-ink-subtle">{plural(total, "contact")}</span>
+          <div className="flex items-center gap-3">
+            {can("contacts.manage") && (
+              <Button size="sm" variant="secondary" loading={verifyContacts.isPending} onClick={() => verifyContacts.mutate(undefined)}>
+                Verify unverified
+              </Button>
+            )}
+            {total !== undefined && <span className="tabular text-[13px] text-ink-subtle">{plural(total, "contact")}</span>}
+          </div>
         )}
       </div>
 

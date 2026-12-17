@@ -332,4 +332,49 @@ describe("Inbox Bounce Handling & Idempotency", () => {
     expect(outcome).toBe("bounce");
     expect(txSpy).not.toHaveBeenCalled();
   });
+
+  it("does not associate an ambiguous recipient-only reply fallback with a single campaign", async () => {
+    const recipient = "same-contact@hotel.com";
+    vi.spyOn(prisma.send, "findMany")
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { id: "send-a", campaignId: "camp-a", email: recipient, status: "SENT", messageId: "<a@focusrealm.org>" },
+        { id: "send-b", campaignId: "camp-b", email: recipient, status: "SENT", messageId: "<b@focusrealm.org>" },
+      ] as any);
+    vi.spyOn(prisma.send, "findFirst").mockResolvedValue({
+      id: "send-a",
+      campaignId: "camp-a",
+      email: recipient,
+      status: "SENT",
+      messageId: "<a@focusrealm.org>",
+    } as any);
+    vi.spyOn(prisma.sendEvent, "findFirst").mockResolvedValue(null);
+
+    let savedState: ImapState | null = null;
+    vi.spyOn(prisma.setting, "findUnique").mockResolvedValue({
+      id: "s-imap",
+      key: "imap.state",
+      value: { unmatchedReplies: [] },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    } as any);
+    (vi.spyOn(prisma.setting, "upsert") as any).mockImplementation(async (args: any) => {
+      savedState = args.update.value;
+      return {} as any;
+    });
+
+    const msg: IncomingMessage = {
+      ...baseMessage,
+      from: `Same Contact <${recipient}>`,
+      subject: "Re: Follow-up",
+      headers: { "in-reply-to": "<a@focusrealm.org>" },
+      text: "Thanks, I am interested.",
+      date: new Date("2026-11-25T12:00:00Z"),
+    };
+
+    const outcome = await _applyClassification(msg, "focusrealm.org", "mb-a");
+    expect(outcome).toBeNull();
+    expect(savedState).not.toBeNull();
+    expect(savedState!.unmatchedReplies).toHaveLength(1);
+  });
 });

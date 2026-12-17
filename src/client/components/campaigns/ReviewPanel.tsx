@@ -57,8 +57,21 @@ export function ReviewPanel({ review, fromLine }: { review: CampaignReviewDto; f
           <Stat label="In the list" value={num(review.total)} />
           <Stat label="Will receive it" value={num(review.ready)} tone={review.ready ? "success" : "warning"} />
           <Stat label="Missing information" value={num(review.missingFields.length)} tone={review.missingFields.length ? "warning" : "default"} />
-          <Stat label="Suppressed" value={num(review.suppressed.length)} />
+          <Stat label="Suppressed / Invalid" value={num(review.suppressed.length + (review.invalid?.length ?? 0))} />
         </div>
+
+        {review.verificationCounts && (
+          <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-ink-subtle font-medium">Email verification:</span>
+            <Badge tone="success">{num(review.verificationCounts.valid)} Valid</Badge>
+            <Badge tone="danger">{num(review.verificationCounts.invalid)} Invalid (blocked)</Badge>
+            <Badge tone="warning">{num(review.verificationCounts.risky)} Risky</Badge>
+            <Badge tone="neutral">{num(review.verificationCounts.unknown)} Unknown</Badge>
+            {(review.verificationCounts.pending ?? 0) > 0 && (
+              <Badge tone="neutral">{num(review.verificationCounts.pending!)} Pending</Badge>
+            )}
+          </div>
+        )}
 
         {/* Template distribution breakdown */}
         {review.templateBreakdown && review.templateBreakdown.length > 0 && (
@@ -111,6 +124,15 @@ export function ReviewPanel({ review, fromLine }: { review: CampaignReviewDto; f
           <div className="grid gap-5 lg:grid-cols-2">
             <IssueList title="Missing information" items={review.missingFields} render={(i) => `missing ${i.fields.join(", ")}`} />
             <IssueList title="Suppressed (won't be emailed)" items={review.suppressed} render={(i) => i.reason.replace("Suppressed: ", "")} />
+            {(review.invalid?.length ?? 0) > 0 && (
+              <IssueList title="Invalid / Hard-bounced (blocked)" items={review.invalid!} render={(i) => i.reason} />
+            )}
+            {(review.risky?.length ?? 0) > 0 && (
+              <IssueList title="Risky addresses (review before sending)" items={review.risky!} render={(i) => i.reason} />
+            )}
+            {(review.unknown?.length ?? 0) > 0 && (
+              <IssueList title="Unknown verification (review before sending)" items={review.unknown!} render={(i) => i.reason} />
+            )}
           </div>
           {review.missingFields.length > 0 && (
             <p className="text-xs text-ink-subtle">

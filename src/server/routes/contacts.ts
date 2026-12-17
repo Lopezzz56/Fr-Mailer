@@ -10,6 +10,12 @@ import { audit } from "../lib/audit.js";
 import { ok, okPage, searchParam, skipTake } from "../lib/http.js";
 import { contactInclude, toContactDtos, toSendDto } from "../lib/serialize.js";
 import { parseWorkbook, planImport, runImport, selectSheet, suggestMapping, validateMapping } from "../services/contact-import.js";
+import {
+  VERIFICATION_STALE_MS,
+  enqueueContactVerification,
+  getContactVerificationSummary,
+  verifyContactsAndCache,
+} from "../services/email-verification.js";
 import { computeImportQuality, detectProspectListType } from "../services/classification.js";
 import { invalidateOverviewCache } from "./overview.js";
 import { visibleListsWhere } from "../lib/resource-visibility.js";
@@ -72,6 +78,12 @@ router.get(
       const suppressed = await prisma.suppressionEntry.findMany({ select: { email: true } });
       where.email = { in: suppressed.map((s) => s.email) };
     }
+    if (filter === "valid" || filter === "invalid" || filter === "risky" || filter === "unknown") {
+      where.emailVerificationStatus = filter.toUpperCase() as "VALID" | "INVALID" | "RISKY" | "UNKNOWN";
+    }
+    if (filter === "unverified") {
+      where.emailVerificationStatus = null;
+    }
 
     const [rows, total] = await Promise.all([
       prisma.contact.findMany({ where, include: contactInclude, orderBy: { importedAt: "desc" }, ...skipTake(page, pageSize) }),
@@ -82,6 +94,15 @@ router.get(
       cachedDefaultContacts.set(userId, { data: dtos, total, expiresAt: now + CONTACTS_CACHE_TTL_MS });
     }
     okPage(res, dtos, page, pageSize, total);
+  })
+);
+
+router.get(
+  "/verification-summary",
+  asyncHandler(async (req, res) => {
+    const listId = searchParam(req.query.listId);
+    const summary = await getContactVerificationSummary(listId);
+    ok(res, summary);
   })
 );
 
@@ -271,6 +292,8 @@ router.post(
       where: { id: { in: contactIds } },
       include: contactInclude,
     });
+    enqueueContactVerification(contacts);
+    invalidateContactsCache();
     const byId = new Map((await toContactDtos(contacts, req.user!.id)).map((contact) => [contact.id, contact]));
     ok(res, contactIds.map((id) => byId.get(id)).filter(Boolean), 201);
   })
@@ -319,8 +342,60 @@ router.post(
       },
       include: contactInclude,
     });
+    enqueueContactVerification([contact]);
+    invalidateContactsCache();
     await audit(req, { action: "contact.create", entityType: "Contact", entityId: contact.id, metadata: { email: contact.email } });
     ok(res, (await toContactDtos([contact], req.user!.id))[0], 201);
+  })
+);
+
+router.post(
+  "/verify",
+  requirePermission("contacts.manage"),
+  asyncHandler(async (req, res) => {
+    const body = z
+      .object({
+        ids: z.array(IdSchema).max(500).optional(),
+        force: z.boolean().optional().default(false),
+      })
+      .parse(req.body ?? {});
+
+    const staleBefore = new Date(Date.now() - VERIFICATION_STALE_MS);
+    const contacts = body.ids?.length
+      ? await prisma.contact.findMany({
+          where: { id: { in: body.ids } },
+          select: { id: true, email: true, emailVerifiedAt: true, emailVerificationStatus: true },
+        })
+      : await prisma.contact.findMany({
+          where: body.force
+            ? {}
+            : {
+                OR: [
+                  { emailVerificationStatus: null },
+                  { emailVerifiedAt: null },
+                  { emailVerifiedAt: { lt: staleBefore } },
+                ],
+              },
+          select: { id: true, email: true, emailVerifiedAt: true, emailVerificationStatus: true },
+          take: 500,
+          orderBy: { importedAt: "desc" },
+        });
+
+    const verifiedMap = await verifyContactsAndCache(contacts, { force: body.force });
+    invalidateContactsCache();
+
+    const counts = { VALID: 0, INVALID: 0, RISKY: 0, UNKNOWN: 0 };
+    for (const r of verifiedMap.values()) {
+      counts[r.status]++;
+    }
+
+    await audit(req, {
+      action: "contacts.verify",
+      entityType: "Contact",
+      metadata: { requested: contacts.length, verified: verifiedMap.size, counts },
+    });
+
+    ok(res, { verified: verifiedMap.size, counts });
   })
 );
 
@@ -349,7 +424,19 @@ router.patch(
   asyncHandler(async (req, res) => {
     const id = IdSchema.parse(req.params.id);
     const input = ContactInputSchema.partial().parse(req.body);
-    const data: Prisma.ContactUpdateInput = { ...input };
+    const existingContact = await prisma.contact.findUnique({ where: { id }, select: { email: true } });
+    if (!existingContact) throw AppError.notFound("CONTACT_NOT_FOUND", "That contact no longer exists.");
+    const emailChanged = Boolean(input.email && input.email.trim().toLowerCase() !== existingContact.email.toLowerCase());
+    const data: Prisma.ContactUpdateInput = {
+      ...input,
+      ...(emailChanged
+        ? {
+            emailVerificationStatus: null,
+            emailVerificationReason: null,
+            emailVerifiedAt: null,
+          }
+        : {}),
+    };
     // If a person manually updates segment or persona and doesn't specify status, mark as MANUAL
     if (input.hotelSegment !== undefined && input.hotelSegmentStatus === undefined) {
       data.hotelSegmentStatus = input.hotelSegment ? "MANUAL" : null;
@@ -360,6 +447,10 @@ router.patch(
       data.contactPersonaConfidence = input.contactPersona ? 1.0 : null;
     }
     const contact = await prisma.contact.update({ where: { id }, data, include: contactInclude });
+    if (emailChanged) {
+      enqueueContactVerification([contact], { force: true });
+    }
+    invalidateContactsCache();
     await audit(req, { action: "contact.update", entityType: "Contact", entityId: id, metadata: { email: contact.email, fields: Object.keys(input) } });
     ok(res, (await toContactDtos([contact], req.user!.id))[0]);
   })

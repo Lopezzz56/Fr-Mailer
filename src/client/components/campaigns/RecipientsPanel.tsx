@@ -1008,7 +1008,7 @@ export function RecipientsPanel({
   return (
     <Card>
       {awaitingRecipientCount > 0 && can("campaigns.approve") && (
-        <div className="flex items-center justify-between gap-3 bg-amber-500/10 border-b border-amber-500/20 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-500/10 border-b border-amber-500/20 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200">
           <div className="flex items-center gap-2">
             <Clock className="h-4 w-4 text-amber-600" />
             <span>

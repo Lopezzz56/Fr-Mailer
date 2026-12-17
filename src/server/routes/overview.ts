@@ -33,6 +33,7 @@ import {
   AssignMailboxUserInputSchema,
   UpdateMailboxUserInputSchema,
   OverviewFilterQuerySchema,
+  FounderOfficeQueueFilterQuerySchema,
   IdSchema,
   type ActivityDto,
   type MailboxStatusDto,
@@ -40,6 +41,7 @@ import {
   type WorkspaceQueueDto,
 } from "../../shared/types.js";
 import { getOverviewData } from "../services/overview-service.js";
+import { getFounderOfficeQueueData } from "../services/founder-office-queue-service.js";
 import { audit } from "../lib/audit.js";
 
 const overviewCache = new Map<string, { data: OverviewDto; expiresAt: number }>();
@@ -65,6 +67,16 @@ overviewRouter.get(
 
     const data = await getOverviewData(filters);
     overviewCache.set(cacheKey, { data, expiresAt: now + OVERVIEW_CACHE_TTL_MS });
+    ok(res, data);
+  })
+);
+
+overviewRouter.get(
+  "/founder-office-queue",
+  requirePermission("audit.view"),
+  asyncHandler(async (req, res) => {
+    const filters = FounderOfficeQueueFilterQuerySchema.parse(req.query);
+    const data = await getFounderOfficeQueueData(filters);
     ok(res, data);
   })
 );
@@ -121,6 +133,11 @@ overviewRouter.get(
 
     if (!campaignIds.length) return ok(res, emptyQueue);
 
+    const activeSendingIds = campaignRows
+      .filter((c) => c.status === "SENDING" || c.status === "PAUSED")
+      .map((c) => c.id);
+    const activeSendWhere: Prisma.SendWhereInput = { campaignId: { in: activeSendingIds } };
+
     const now = new Date();
     const baseSendWhere: Prisma.SendWhereInput = { campaignId: { in: campaignIds } };
     const [replyCount, dueFollowUpCount, failedCount, unknownCount, replyRows, followUpRows, failedRows, unknownRows] =
@@ -135,8 +152,8 @@ overviewRouter.get(
             scheduledFor: { lte: now },
           },
         }),
-        prisma.send.count({ where: { ...baseSendWhere, status: "FAILED" } }),
-        prisma.send.count({ where: { ...baseSendWhere, status: "UNKNOWN" } }),
+        activeSendingIds.length ? prisma.send.count({ where: { ...activeSendWhere, status: "FAILED" } }) : Promise.resolve(0),
+        activeSendingIds.length ? prisma.send.count({ where: { ...activeSendWhere, status: "UNKNOWN" } }) : Promise.resolve(0),
         prisma.send.findMany({
           where: { ...baseSendWhere, repliedAt: { not: null } },
           include: {
@@ -164,18 +181,22 @@ overviewRouter.get(
           orderBy: { scheduledFor: "asc" },
           take: 12,
         }),
-        prisma.send.findMany({
-          where: { ...baseSendWhere, status: "FAILED" },
-          include: { campaign: { select: { id: true, name: true } }, contact: { select: { firstName: true, lastName: true } } },
-          orderBy: { updatedAt: "desc" },
-          take: 12,
-        }),
-        prisma.send.findMany({
-          where: { ...baseSendWhere, status: "UNKNOWN" },
-          include: { campaign: { select: { id: true, name: true } }, contact: { select: { firstName: true, lastName: true } } },
-          orderBy: { updatedAt: "desc" },
-          take: 12,
-        }),
+        activeSendingIds.length
+          ? prisma.send.findMany({
+              where: { ...activeSendWhere, status: "FAILED" },
+              include: { campaign: { select: { id: true, name: true } }, contact: { select: { firstName: true, lastName: true } } },
+              orderBy: { updatedAt: "desc" },
+              take: 12,
+            })
+          : Promise.resolve([]),
+        activeSendingIds.length
+          ? prisma.send.findMany({
+              where: { ...activeSendWhere, status: "UNKNOWN" },
+              include: { campaign: { select: { id: true, name: true } }, contact: { select: { firstName: true, lastName: true } } },
+              orderBy: { updatedAt: "desc" },
+              take: 12,
+            })
+          : Promise.resolve([]),
       ]);
 
     const toQueueSend = (send: (typeof replyRows)[number] | (typeof followUpRows)[number]) => {
@@ -445,6 +466,12 @@ mailboxRouter.post(
     }
     const { setLiveSending } = await import("../services/mailbox-config.js");
     const result = await setLiveSending(enabled);
+    if (!result.success) {
+      throw AppError.conflict(
+        "DEPLOYMENT_CONFIG_REQUIRED",
+        "Live sending is deployment-controlled. Set ALLOW_LIVE_SENDING in the deployed environment and redeploy."
+      );
+    }
     ok(res, result);
   })
 );

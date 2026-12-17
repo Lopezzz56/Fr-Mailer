@@ -2,10 +2,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useNavigate, useParams } from "react-router-dom";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ClipboardPaste, Copy, FileUp, Paperclip, Sparkles, Trash2, X } from "lucide-react";
 import { api, errorMessage } from "../../lib/api";
-import { useContacts, useContactFields, useInvalidate, useTemplate } from "../../lib/queries";
+import { keys, useContacts, useContactFields, useInvalidate, useTemplate } from "../../lib/queries";
 import { useDebounced, useTitle, useUnsavedChanges } from "../../lib/hooks";
 import { useAuth } from "../../lib/auth";
 import { contactName, plural } from "../../lib/format";
@@ -37,29 +37,14 @@ interface Draft {
   scope: TemplateScope;
 }
 
-function getEmptyDraft(userName?: string, defaultScope: TemplateScope = "PERSONAL", defaultCategory = ""): Draft {
-  const cleanName = userName && !/demo|founder|admin|test/i.test(userName) ? userName.trim() : "";
+function getEmptyDraft(_userName?: string, defaultScope: TemplateScope = "PERSONAL", defaultCategory = ""): Draft {
   return {
     name: "",
     description: "",
     category: defaultCategory,
-    subject: "Ensuring frontline service execution at {{company|your hotel}}",
+    subject: "",
     mode: "text",
-    body:
-      "Hi {{firstName|company|Hospitality Team}},\n\n" +
-      "I’m reaching out on behalf of Sehej Sharma, Founder & CEO of FocusRealm.\n\n" +
-      "One of the key challenges in hospitality is ensuring that SOPs, training, and service standards defined at the corporate level are consistently followed by frontline teams across properties. Even when standards are clearly documented, ensuring that tasks are executed correctly, verified, and recorded can be difficult across multiple teams and locations.\n\n" +
-      "Mise Hotel, our hospitality-focused Service Execution Platform, is designed to address this challenge by bringing SOPs, training, and operational workflows together in a mobile-first platform. It helps translate documented standards into assigned tasks, supports teams in executing them, and captures evidence of completion to improve operational visibility and accountability.\n\n" +
-      "As we continue developing Mise Hotel, we would welcome the opportunity to explore a pilot with {{company|your team}} to demonstrate the platform, understand your operational requirements, and gather feedback from your team.\n\n" +
-      "We are also bringing together experienced hospitality leaders for the FocusRealm Hotel Advisory Board, where industry experts can help shape Mise Hotel around the real-world needs of hotel operations, workforce training, and service delivery. Given {{company|your organization}}’s experience in the hospitality industry, we would be honoured to explore your potential involvement.\n\n" +
-      "Would your team be available for a 20-minute meeting with Sehej to discuss Mise Hotel, a potential pilot, and the advisory opportunity? We would be happy to coordinate a time that suits your schedule.\n\n" +
-      "Thank you for your time. We look forward to the opportunity to connect.\n\n" +
-      "Best wishes,\n" +
-      (cleanName ? `${cleanName}\n` : "") +
-      "Founder’s Office\n" +
-      "FocusRealm\n" +
-      "https://misehotel.com/\n" +
-      "https://focusrealm.org/",
+    body: "",
     textAlt: "",
     scope: defaultScope,
   };
@@ -90,12 +75,10 @@ const SAMPLE = { firstName: "Alex", lastName: "Morgan", fullName: "Alex Morgan",
 export function TemplateEditorPage({
   embedded = false,
   onSaved,
-  onCancel,
   initialScope,
   initialCategory,
   initialTemplateId,
   campaignId,
-  cancelLabel = "Back to Campaign Templates",
 }: {
   embedded?: boolean;
   onSaved?: (template: TemplateDto) => void;
@@ -113,6 +96,7 @@ export function TemplateEditorPage({
   const isNew = !templateId;
   const navigate = useNavigate();
   const toast = useToast();
+  const queryClient = useQueryClient();
   const invalidate = useInvalidate();
   const { user, can } = useAuth();
   const readOnly = !can("templates.manage");
@@ -148,9 +132,12 @@ export function TemplateEditorPage({
   const focused = useRef<{ el: HTMLInputElement | HTMLTextAreaElement; key: "subject" | "body" | "textAlt" } | null>(null);
   const currentIdRef = useRef(effectiveId);
 
+  const sigAppliedRef = useRef(false);
+
   useEffect(() => {
     if (currentIdRef.current !== effectiveId) {
       currentIdRef.current = effectiveId;
+      sigAppliedRef.current = false;
       if (isNew) {
         const next = getEmptyDraft(
           user?.name,
@@ -169,19 +156,22 @@ export function TemplateEditorPage({
   }, [effectiveId, isNew, user?.name, initialScope, campaignId, initialCategory]);
 
   useEffect(() => {
-    if (isNew && draft && !touched && user?.name && !draft.body.includes(user.name)) {
-      const cleanName = user.name && !/demo|founder|admin|test/i.test(user.name) ? user.name.trim() : "";
-      if (cleanName) {
-        const next = getEmptyDraft(
-          cleanName,
-          initialScope ?? (campaignId ? "CAMPAIGN" : "PERSONAL"),
-          initialCategory ?? ""
-        );
-        setDraft(next);
-        setSaved(next);
-      }
+    if (sigAppliedRef.current || !isNew || !draft || !saved || touched || !user?.name) return;
+    if (draft.name !== saved.name || draft.body !== saved.body || draft.subject !== saved.subject) return;
+    const cleanName = !/demo|founder|admin|test/i.test(user.name) ? user.name.trim() : "";
+    if (!cleanName || draft.body.includes(cleanName)) {
+      sigAppliedRef.current = true;
+      return;
     }
-  }, [isNew, user?.name, touched, draft, initialScope, campaignId, initialCategory]);
+    sigAppliedRef.current = true;
+    const next = getEmptyDraft(
+      cleanName,
+      initialScope ?? (campaignId ? "CAMPAIGN" : "PERSONAL"),
+      initialCategory ?? ""
+    );
+    setDraft(next);
+    setSaved(next);
+  }, [isNew, user?.name, touched, draft, saved, initialScope, campaignId, initialCategory]);
 
   useEffect(() => {
     if (template.data && !draft) {
@@ -195,7 +185,19 @@ export function TemplateEditorPage({
   }, [template.data]);
 
   useTitle(embedded ? "New campaign" : isNew ? "New template" : (template.data?.data.name ?? "Template"));
-  const dirty = Boolean((draft && saved && JSON.stringify(draft) !== JSON.stringify(saved)) || pendingAttachments.length > 0);
+  const dirty = Boolean(
+    (draft &&
+      saved &&
+      (draft.name !== saved.name ||
+        draft.description !== saved.description ||
+        draft.category !== saved.category ||
+        draft.scope !== saved.scope ||
+        draft.subject !== saved.subject ||
+        draft.mode !== saved.mode ||
+        draft.body !== saved.body ||
+        draft.textAlt !== saved.textAlt)) ||
+      pendingAttachments.length > 0
+  );
   const blocker = useUnsavedChanges(dirty);
 
   // Preview recipient
@@ -204,13 +206,18 @@ export function TemplateEditorPage({
   const contacts = useContacts({ page: 1, search: useDebounced(recipientSearch) });
   const recipient = contacts.data?.data.find((c) => c.id === recipientId);
 
-  const parts = draft ? toParts(draft) : null;
-  const errors = parts ? validateTemplate(parts) : [];
+  const parts = useMemo(
+    () => (draft ? toParts(draft) : null),
+    [draft?.mode, draft?.subject, draft?.body, draft?.textAlt] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const errors = useMemo(() => (parts ? validateTemplate(parts) : []), [parts]);
+  const debouncedPreviewParts = useDebounced(parts, 150);
   const preview = useMemo(() => {
-    if (!parts) return null;
-    return renderEmail(parts, recipient ? contactMergeData(recipient) : SAMPLE);
-  }, [parts?.subject, parts?.bodyHtml, parts?.bodyText, recipient]); // eslint-disable-line react-hooks/exhaustive-deps
-  const used = parts ? extractMergeFields(parts) : [];
+    const targetParts = debouncedPreviewParts ?? parts;
+    if (!targetParts) return null;
+    return renderEmail(targetParts, recipient ? contactMergeData(recipient) : SAMPLE);
+  }, [debouncedPreviewParts, parts, recipient]);
+  const used = useMemo(() => (parts ? extractMergeFields(parts) : []), [parts]);
 
   const save = useMutation({
     mutationFn: async () => {
@@ -246,13 +253,14 @@ export function TemplateEditorPage({
 
       return { template: savedTemplate, created: creating || createdDuringFlow };
     },
-    onSuccess: async ({ template: savedTemplate, created }) => {
+    onSuccess: ({ template: savedTemplate, created }) => {
       const updatedDraft = { ...draft!, name: savedTemplate.name };
       flushSync(() => {
         setDraft(updatedDraft);
         setSaved(updatedDraft);
       });
-      await invalidate("templates", "campaigns");
+      queryClient.setQueryData(keys.template(savedTemplate.id), { data: savedTemplate });
+      void invalidate("templates", "campaigns");
       toast.success(created ? "Template created" : "Template saved");
       if (embedded && onSaved) {
         onSaved(savedTemplate);
@@ -264,8 +272,9 @@ export function TemplateEditorPage({
   });
   const duplicate = useMutation({
     mutationFn: () => api.post<TemplateDto>(`/api/templates/${id}/duplicate`),
-    onSuccess: async (res) => {
-      await invalidate("templates");
+    onSuccess: (res) => {
+      queryClient.setQueryData(keys.template(res.data.id), { data: res.data });
+      void invalidate("templates");
       toast.success("Template duplicated", res.data.name);
       setDraft(null);
       navigate(`/templates/${res.data.id}`);
@@ -274,9 +283,9 @@ export function TemplateEditorPage({
   });
   const remove = useMutation({
     mutationFn: () => api.delete(`/api/templates/${id}`),
-    onSuccess: async () => {
+    onSuccess: () => {
       flushSync(() => setSaved(draft));
-      await invalidate("templates");
+      void invalidate("templates");
       toast.success("Template deleted");
       navigate("/templates");
     },
@@ -338,7 +347,6 @@ export function TemplateEditorPage({
         actions={
           (!readOnly || embedded) && (
             <>
-              {embedded && <Button variant="secondary" onClick={onCancel}>{cancelLabel}</Button>}
               {!readOnly && <>
               <Button
                 variant="secondary"
@@ -536,7 +544,7 @@ export function TemplateEditorPage({
                               try {
                                 await api.delete(`/api/templates/${templateId}/attachments/${attachment.id}`);
                                 setAttachments((current) => current.filter((item) => item.id !== attachment.id));
-                                await invalidate("templates");
+                                void invalidate("templates");
                               } catch (error) {
                                 toast.error("Couldn't remove attachment", errorMessage(error));
                               }
@@ -574,18 +582,32 @@ export function TemplateEditorPage({
           <Panel
             title="Email"
             actions={
-              <FilterChips
-                label="Email format"
-                value={draft.mode}
-                onChange={(mode) => {
-                  if (mode === draft.mode) return;
-                  setDraft((d) => (mode === "html" ? { ...d!, mode, body: plainTextToHtml(d!.body), textAlt: d!.body } : { ...d!, mode, body: d!.textAlt || d!.body.replace(/<[^>]+>/g, ""), textAlt: "" }));
-                }}
-                options={[
-                  { key: "text", label: "Plain text" },
-                  { key: "html", label: "HTML" },
-                ]}
-              />
+              <div className="flex items-center gap-2">
+                {!readOnly && (draft.subject.trim() || draft.body.trim()) && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setDraft((d) => (d ? { ...d, subject: "", body: "", textAlt: "" } : d));
+                      setTouched(true);
+                    }}
+                  >
+                    Clear
+                  </Button>
+                )}
+                <FilterChips
+                  label="Email format"
+                  value={draft.mode}
+                  onChange={(mode) => {
+                    if (mode === draft.mode) return;
+                    setDraft((d) => (mode === "html" ? { ...d!, mode, body: plainTextToHtml(d!.body), textAlt: d!.body } : { ...d!, mode, body: d!.textAlt || d!.body.replace(/<[^>]+>/g, ""), textAlt: "" }));
+                  }}
+                  options={[
+                    { key: "text", label: "Plain text" },
+                    { key: "html", label: "HTML" },
+                  ]}
+                />
+              </div>
             }
           >
             <div className="space-y-4">

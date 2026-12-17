@@ -230,6 +230,19 @@ export function AdvancedCampaignStudio({
   const [editBody, setEditBody] = useState("");
   const [isSavingOverride, setIsSavingOverride] = useState(false);
   const [isResettingOverride, setIsResettingOverride] = useState(false);
+  const [pendingOverrides, setPendingOverrides] = useState<
+    Record<
+      string,
+      {
+        contactId: string;
+        templateId: string;
+        customSubject: string;
+        customBodyHtml: string;
+        customBodyText: string;
+        reason: string;
+      }
+    >
+  >({});
 
   const openPreview = (sample: SimulationResult["sample"][0]) => {
     setPreviewSample(sample);
@@ -894,14 +907,26 @@ export function AdvancedCampaignStudio({
 
       if (isNew) {
         const res = await api.post<CampaignDetailDto>("/api/campaigns", payload);
-        return res.data;
+        const created = res.data;
+        const overrideEntries = Object.values(pendingOverrides);
+        if (overrideEntries.length > 0) {
+          await Promise.all(
+            overrideEntries.map((ov) =>
+              api.post(`/api/campaigns/${created.id}/overrides`, {
+                ...ov,
+                isCustom: true,
+              })
+            )
+          );
+        }
+        return created;
       } else {
         const res = await api.patch<CampaignDetailDto>(`/api/campaigns/${campaignId}`, payload);
         return res.data;
       }
     },
-    onSuccess: async (campaign) => {
-      await invalidate("campaigns", "overview");
+    onSuccess: (campaign) => {
+      void invalidate("campaigns", "overview");
       toast.success(isNew ? "Multi-template campaign created!" : "Campaign updated successfully.");
       if (onDone) {
         onDone(campaign.id);
@@ -924,7 +949,24 @@ export function AdvancedCampaignStudio({
   }));
 
   const selectedList = listsQuery.data?.data.find((l) => l.id === contactListId);
-  const sim = simulationQuery.data;
+  const rawSim = simulationQuery.data;
+  const sim = rawSim
+    ? {
+        ...rawSim,
+        sample: rawSim.sample.map((s) => {
+          const ov = !campaignId ? pendingOverrides[s.contactId] : undefined;
+          if (!ov) return s;
+          return {
+            ...s,
+            subject: ov.customSubject,
+            html: ov.customBodyHtml,
+            text: ov.customBodyText,
+            isCustom: true,
+            assignmentReason: ov.reason,
+          };
+        }),
+      }
+    : undefined;
   const advanceWizard = () => {
     if (wizardStep === 0 && !name.trim()) {
       toast.error("Add a campaign name", "Name your campaign before continuing.");
@@ -947,38 +989,126 @@ export function AdvancedCampaignStudio({
     setWizardStep((step) => Math.min(step + 1, 4));
   };
 
+  const inSubFlow = audienceMode !== "select" || emailMode !== "select";
+
+  const handleBackFromSubFlow = () => {
+    if (wizardStep === 0 && audienceMode === "import") {
+      setAudienceMode("select");
+      return;
+    }
+    if (emailMode === "create") {
+      setEmailMode("select");
+      if (targetSequenceStep !== null) {
+        setWizardStep(2);
+        setTargetSequenceStep(null);
+      }
+      return;
+    }
+    if (emailMode === "edit") {
+      setEditingTemplateId(null);
+      setEmailMode("select");
+    }
+  };
+
+  const subFlowBackLabel =
+    wizardStep === 0 && audienceMode === "import"
+      ? "Back to Contacts"
+      : emailMode === "create" && targetSequenceStep !== null
+      ? "Back to Sequence"
+      : "Back to Campaign Templates";
+
+  const renderNavBar = () => {
+    if (inSubFlow) {
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface px-4 py-3">
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<ArrowLeft className="h-4 w-4" />}
+            onClick={handleBackFromSubFlow}
+          >
+            {subFlowBackLabel}
+          </Button>
+          <span className="text-xs text-ink-subtle">
+            Campaign progress is preserved while you work here.
+          </span>
+        </div>
+      );
+    }
+
+    return (
+      <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-line bg-surface px-4 py-3">
+        <div className="flex gap-2">
+          {wizardStep > 0 ? (
+            <Button
+              variant="secondary"
+              icon={<ArrowLeft className="h-4 w-4" />}
+              onClick={() => setWizardStep((step) => Math.max(step - 1, 0))}
+            >
+              Previous
+            </Button>
+          ) : (
+            <ButtonLink to="/campaigns" variant="secondary" className="text-center justify-center">
+              Cancel
+            </ButtonLink>
+          )}
+        </div>
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 w-full sm:w-auto">
+          {wizardStep === 3 && (
+            <Button
+              variant="secondary"
+              icon={<FlaskConical className="h-4 w-4" />}
+              onClick={openTestModal}
+              disabled={selectedTemplates.length === 0 || !contactListId}
+              className="w-full sm:w-auto justify-center"
+            >
+              Send Test Email
+            </Button>
+          )}
+          {wizardStep < 4 ? (
+            <Button variant="primary" icon={<ArrowRight className="h-4 w-4" />} onClick={advanceWizard}>
+              Next
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              loading={saveMutation.isPending}
+              onClick={() => saveMutation.mutate()}
+              icon={<Send className="h-4 w-4" />}
+              className="w-full sm:w-auto justify-center"
+            >
+              {isNew ? "Create & Review Campaign" : "Save Changes"}
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <CampaignWorkflowSteps
         activeStep={wizardStep}
-        onStepChange={audienceMode === "import" || emailMode !== "select" ? undefined : setWizardStep}
+        onStepChange={inSubFlow ? undefined : setWizardStep}
       />
+
+      {/* Top Navigation Bar (Prev / Next or Sub-flow Back) */}
+      {renderNavBar()}
 
       {/* Core campaign setup */}
       {wizardStep === 0 && audienceMode === "import" && (
-        <div className="space-y-3">
-          <div>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={<ArrowLeft className="h-4 w-4" />}
-              onClick={() => setAudienceMode("select")}
-            >
-              Back to Contacts
-            </Button>
-          </div>
-          <Panel>
-            <ImportPage
-              embedded
-              onCancel={() => setAudienceMode("select")}
-              onImportComplete={(list) => {
-                setContactListId(list.id);
-                setAudienceMode("select");
-                toast.success("Audience imported", `${list.name} is selected for this campaign.`);
-              }}
-            />
-          </Panel>
-        </div>
+        <Panel>
+          <ImportPage
+            embedded
+            onCancel={() => setAudienceMode("select")}
+            onImportComplete={(list) => {
+              setContactListId(list.id);
+              setAudienceMode("select");
+              toast.success("Audience imported", `${list.name} is selected for this campaign.`);
+            }}
+          />
+        </Panel>
       )}
       {wizardStep === 0 && audienceMode === "select" && <Panel
         title="Contacts & campaign details"
@@ -1171,90 +1301,55 @@ export function AdvancedCampaignStudio({
       )}
 
       {wizardStep === 1 && emailMode === "create" && (
-        <div className="space-y-4">
-          <div>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={<ArrowLeft className="h-4 w-4" />}
-              onClick={() => {
-                setEmailMode("select");
-                if (targetSequenceStep !== null) {
-                  setWizardStep(2);
-                  setTargetSequenceStep(null);
-                }
-              }}
-            >
-              {targetSequenceStep !== null ? "Back to Sequence" : "Back to Campaign Templates"}
-            </Button>
-          </div>
-          <TemplateEditorPage
-            embedded
-            campaignId={campaignId}
-            initialScope="CAMPAIGN"
-            cancelLabel="Back to Campaign Templates"
-            onCancel={() => {
-              setEmailMode("select");
-              if (targetSequenceStep !== null) {
-                setWizardStep(2);
-                setTargetSequenceStep(null);
-              }
-            }}
-            onSaved={(saved) => {
-              useCreatedTemplate(saved);
-              if (targetSequenceStep !== null) {
-                setSequenceSteps((prev) =>
-                  prev.map((step, idx) =>
-                    idx === targetSequenceStep ? { ...step, templateId: saved.id } : step
-                  )
-                );
-                setWizardStep(2);
-                setTargetSequenceStep(null);
-              }
-            }}
-          />
-        </div>
+        <TemplateEditorPage
+          embedded
+          campaignId={campaignId}
+          initialScope="CAMPAIGN"
+          onCancel={() => {
+            setEmailMode("select");
+            if (targetSequenceStep !== null) {
+              setWizardStep(2);
+              setTargetSequenceStep(null);
+            }
+          }}
+          onSaved={(saved) => {
+            useCreatedTemplate(saved);
+            if (targetSequenceStep !== null) {
+              setSequenceSteps((prev) =>
+                prev.map((step, idx) =>
+                  idx === targetSequenceStep ? { ...step, templateId: saved.id } : step
+                )
+              );
+              setWizardStep(2);
+              setTargetSequenceStep(null);
+            }
+          }}
+        />
       )}
 
       {wizardStep === 1 && emailMode === "edit" && editingTemplateId && (
-        <div className="space-y-4">
-          <div>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={<ArrowLeft className="h-4 w-4" />}
-              onClick={() => {
-                setEditingTemplateId(null);
-                setEmailMode("select");
-              }}
-            >
-              Back to Campaign Templates
-            </Button>
-          </div>
-          <TemplateEditorPage
-            embedded
-            initialTemplateId={editingTemplateId}
-            campaignId={campaignId}
-            cancelLabel="Back to Campaign Templates"
-            onCancel={() => {
-              setEditingTemplateId(null);
-              setEmailMode("select");
-            }}
-            onSaved={(saved) => {
-              setSelectedTemplates((prev) =>
-                prev.map((t) =>
-                  t.templateId === saved.id
-                    ? { ...t, name: saved.name, subject: saved.subject }
-                    : t
-                )
-              );
-              setEditingTemplateId(null);
-              setEmailMode("select");
-              void templatesQuery.refetch();
-              toast.success("Template updated", `Saved "${saved.name}".`);
-            }}
-          />
-        </div>
+        <TemplateEditorPage
+          embedded
+          initialTemplateId={editingTemplateId}
+          campaignId={campaignId}
+          onCancel={() => {
+            setEditingTemplateId(null);
+            setEmailMode("select");
+          }}
+          onSaved={(saved) => {
+            setSelectedTemplates((prev) =>
+              prev.map((t) =>
+                t.templateId === saved.id
+                  ? { ...t, name: saved.name, subject: saved.subject }
+                  : t
+              )
+            );
+            setEditingTemplateId(null);
+            setEmailMode("select");
+            void templatesQuery.refetch();
+            toast.success("Template updated", `Saved "${saved.name}".`);
+          }}
+        />
       )}
 
       {wizardStep === 1 && emailMode === "select" && (
@@ -2248,49 +2343,8 @@ export function AdvancedCampaignStudio({
         </Panel>
       )}
 
-      {/* Action Footer */}
-      {audienceMode === "select" && emailMode === "select" && <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-line bg-surface p-4">
-        <div className="flex gap-2">
-          {wizardStep > 0 ? (
-            <Button variant="secondary" onClick={() => setWizardStep((step) => Math.max(step - 1, 0))}>
-              Back
-            </Button>
-          ) : (
-            <ButtonLink to="/campaigns" variant="secondary" className="text-center justify-center">
-              Cancel
-            </ButtonLink>
-          )}
-        </div>
-
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 w-full sm:w-auto">
-          {wizardStep === 3 && (
-            <Button
-              variant="secondary"
-              icon={<FlaskConical className="h-4 w-4" />}
-              onClick={openTestModal}
-              disabled={selectedTemplates.length === 0 || !contactListId}
-              className="w-full sm:w-auto justify-center"
-            >
-              Send Test Email
-            </Button>
-          )}
-          {wizardStep < 4 ? (
-            <Button variant="primary" icon={<ArrowRight className="h-4 w-4" />} onClick={advanceWizard}>
-              Continue
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              loading={saveMutation.isPending}
-              onClick={() => saveMutation.mutate()}
-              icon={<Send className="h-4 w-4" />}
-              className="w-full sm:w-auto justify-center"
-            >
-              {isNew ? "Create & Review Campaign" : "Save Changes"}
-            </Button>
-          )}
-        </div>
-      </div>}
+      {/* Bottom Navigation Bar (Prev / Next or Sub-flow Back) */}
+      {renderNavBar()}
 
       {/* Dialog: Add Template */}
       <Dialog
@@ -2580,25 +2634,33 @@ export function AdvancedCampaignStudio({
           }
           setIsSavingOverride(true);
           try {
+            const customPayload = {
+              contactId: previewSample.contactId,
+              templateId: previewSample.templateId,
+              customSubject: editSubject.trim(),
+              customBodyHtml: plainTextToHtml(editBody.trim()),
+              customBodyText: editBody.trim(),
+              reason: "Customized by user in campaign preview",
+            };
             if (campaignId) {
               await api.post(`/api/campaigns/${campaignId}/overrides`, {
-                contactId: previewSample.contactId,
-                templateId: previewSample.templateId,
-                customSubject: editSubject.trim(),
-                customBodyHtml: plainTextToHtml(editBody.trim()),
-                customBodyText: editBody.trim(),
+                ...customPayload,
                 isCustom: true,
-                reason: "Customized by user in campaign preview",
               });
               await simulationQuery.refetch();
+            } else {
+              setPendingOverrides((prev) => ({
+                ...prev,
+                [previewSample.contactId]: customPayload,
+              }));
             }
             setPreviewSample((prev) =>
               prev
                 ? {
                     ...prev,
-                    subject: editSubject.trim(),
-                    text: editBody.trim(),
-                    html: plainTextToHtml(editBody.trim()),
+                    subject: customPayload.customSubject,
+                    text: customPayload.customBodyText,
+                    html: customPayload.customBodyHtml,
                     isCustom: true,
                     assignmentReason: "Customized by user",
                   }
@@ -2624,6 +2686,18 @@ export function AdvancedCampaignStudio({
                 setPreviewSample(updated);
                 setEditSubject(updated.subject);
                 setEditBody(updated.text || htmlToText(updated.html));
+              }
+            } else {
+              setPendingOverrides((prev) => {
+                const next = { ...prev };
+                delete next[previewSample.contactId];
+                return next;
+              });
+              const original = rawSim?.sample.find((s) => s.contactId === previewSample.contactId);
+              if (original) {
+                setPreviewSample(original);
+                setEditSubject(original.subject);
+                setEditBody(original.text || htmlToText(original.html));
               }
             }
             toast.success(`Reset ${previewSample.email} back to template generated default.`);

@@ -78,7 +78,9 @@ publicRouter.post(
 
     if (!send.unsubscribedAt) {
       const now = new Date();
-      const oneClick = req.body?.["List-Unsubscribe"] === "One-Click";
+      const oneClick =
+        req.body?.["List-Unsubscribe"] === "One-Click" ||
+        req.get("List-Unsubscribe") === "One-Click";
       await prisma.$transaction([
         prisma.send.update({ where: { id: send.id }, data: { unsubscribedAt: now } }),
         prisma.sendEvent.create({ data: { sendId: send.id, type: "UNSUBSCRIBE", occurredAt: now, detail: { via: oneClick ? "one-click" : "page" } } }),

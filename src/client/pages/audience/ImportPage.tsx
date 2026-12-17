@@ -224,7 +224,6 @@ function ProblemRows({
 export function ImportPage({
   embedded = false,
   onImportComplete,
-  onCancel,
 }: {
   embedded?: boolean;
   onImportComplete?: (list: { id: string; name: string }) => void;
@@ -498,12 +497,9 @@ export function ImportPage({
   return (
     <>
       {embedded ? (
-        <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="text-lg font-semibold text-ink">Import a spreadsheet</h2>
-            <p className="mt-1 text-[13px] text-ink-subtle">CSV or Excel (.xlsx), up to 4 MB and 50,000 rows.</p>
-          </div>
-          <Button variant="secondary" onClick={onCancel}>Back to audience</Button>
+        <div className="mb-5">
+          <h2 className="text-lg font-semibold text-ink">Import a spreadsheet</h2>
+          <p className="mt-1 text-[13px] text-ink-subtle">CSV or Excel (.xlsx), up to 4 MB and 50,000 rows.</p>
         </div>
       ) : (
         <PageHeader
@@ -1251,6 +1247,20 @@ export function ImportPage({
               <Stat label="Skipped rows" value={num(result.skipped)} tone={result.skipped ? "warning" : "default"} />
             </div>
           </Panel>
+          {result.verificationPending !== undefined && result.verificationPending > 0 && (
+            <Callout tone="info" title="Email verification running in the background">
+              Verifying {plural(result.verificationPending, "email address")} via DNS/MX and bounce checks. Results will update automatically in Contacts and Lists.
+            </Callout>
+          )}
+          {result.verification && (
+            <Callout
+              tone={result.verification.invalid > 0 || result.verification.risky > 0 ? "warning" : "info"}
+              title="Email verification summary"
+            >
+              {num(result.verification.valid)} valid · {num(result.verification.invalid)} invalid (blocked from sending) ·{" "}
+              {num(result.verification.risky)} risky · {num(result.verification.unknown)} unknown.
+            </Callout>
+          )}
           {result.suppressedInFile > 0 && (
             <Callout
               tone="info"

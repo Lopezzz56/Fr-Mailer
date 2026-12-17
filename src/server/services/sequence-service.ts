@@ -14,6 +14,12 @@ import {
 import { storedAttachments } from "./template-storage.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
+import {
+  CampaignScheduleConfigSchema,
+  DEFAULT_ALLOWED_DAYS,
+  calculateStepScheduledTime,
+  isAfterEndDate,
+} from "../../shared/scheduling.js";
 import type {
   CampaignAutomationMode,
   CampaignRecipientStateDto,
@@ -162,8 +168,47 @@ export async function onStepSent(
     return;
   }
 
-  // 4. Calculate next action time
-  const scheduledFor = calculateNextActionTime(send.sentAt, nextStep.delayDays, nextStep.delayBusinessDaysOnly);
+  // 4. Calculate next action time (respecting campaign scheduleConfig if configured)
+  const parsedSchedule = campaign.scheduleConfig
+    ? CampaignScheduleConfigSchema.safeParse(campaign.scheduleConfig)
+    : null;
+  const scheduleCfg = parsedSchedule?.success ? parsedSchedule.data : null;
+  const stepCfg = scheduleCfg?.steps.find((s) => s.stepIndex === nextStepIndex);
+
+  const scheduledFor = scheduleCfg
+    ? calculateStepScheduledTime({
+        baseDate: send.sentAt,
+        delayDays: stepCfg?.delayDays ?? nextStep.delayDays,
+        delayBusinessDaysOnly: stepCfg?.delayBusinessDaysOnly ?? nextStep.delayBusinessDaysOnly,
+        preferredTime: stepCfg?.preferredTime ?? "10:00",
+        allowedDays: stepCfg?.allowedDays ?? DEFAULT_ALLOWED_DAYS,
+        timezone: scheduleCfg.timezone,
+      })
+    : calculateNextActionTime(send.sentAt, nextStep.delayDays, nextStep.delayBusinessDaysOnly);
+
+  if (scheduleCfg && isAfterEndDate(scheduledFor, scheduleCfg.endDate, scheduleCfg.timezone)) {
+    await db.campaignRecipientState.upsert({
+      where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
+      update: {
+        state: "COMPLETED",
+        currentStepIndex: send.stepIndex,
+        lastSentAt: send.sentAt,
+        lastMessageId: send.messageId,
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
+      create: {
+        campaignId: send.campaignId,
+        contactId: send.contactId,
+        email: send.email,
+        state: "COMPLETED",
+        currentStepIndex: send.stepIndex,
+        lastSentAt: send.sentAt,
+        lastMessageId: send.messageId,
+      },
+    });
+    return;
+  }
 
   // 5. Render email for the next step
   const mergeData = send.contact ? contactMergeData(send.contact) : { email: send.email };
@@ -392,16 +437,17 @@ export async function approveAllPendingFollowUps(
 
   if (!eligibleIds.length) return 0;
 
-  await prisma.$transaction(async (tx) => {
-    await tx.send.updateMany({
+  const now = new Date();
+  await prisma.$transaction([
+    prisma.send.updateMany({
       where: { id: { in: eligibleIds } },
-      data: { approvedAt: new Date() },
-    });
-    await tx.campaignRecipientState.updateMany({
+      data: { approvedAt: now },
+    }),
+    prisma.campaignRecipientState.updateMany({
       where: { campaignId, email: { in: eligibleEmails }, state: "AWAITING_APPROVAL" },
       data: { state: "FOLLOW_UP_SCHEDULED" },
-    });
-  });
+    }),
+  ]);
 
   return eligibleIds.length;
 }

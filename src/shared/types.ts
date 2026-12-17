@@ -1,6 +1,7 @@
 // API contracts shared by server and client: request schemas (validated on the server)
 // and response shapes (what the server returns). Dates are ISO strings over the wire.
 import { z } from "zod";
+import type { CampaignScheduleConfig } from "./scheduling.js";
 import type { UserRole, TemplateScope, CampaignCollaboratorDto } from "./auth.js";
 import { TemplateScopeSchema } from "./auth.js";
 export type { UserRole, TemplateScope, CampaignCollaboratorDto };
@@ -158,6 +159,9 @@ export const ListMembersInputSchema = z.object({
   contactIds: z.array(IdSchema).min(1).max(1000),
 });
 
+export const EmailVerificationStatusSchema = z.enum(["VALID", "INVALID", "RISKY", "UNKNOWN"]);
+export type EmailVerificationStatus = z.infer<typeof EmailVerificationStatusSchema>;
+
 export interface ContactDto {
   id: string;
   email: string;
@@ -172,6 +176,9 @@ export interface ContactDto {
   contactPersona: string | null;
   contactPersonaConfidence: number | null;
   contactPersonaStatus: EnrichmentStatus | null;
+  emailVerificationStatus?: EmailVerificationStatus | null;
+  emailVerificationReason?: string | null;
+  emailVerifiedAt?: string | null;
   customFields: Record<string, string>;
   source: string | null;
   importedAt: string;
@@ -349,6 +356,17 @@ export interface ImportResultDto {
   list: { id: string; name: string } | null;
   errors: ImportRowError[];
   suppressedInFile: number;
+  verificationPending?: number;
+  verification?: { valid: number; invalid: number; risky: number; unknown: number };
+}
+
+export interface ContactVerificationSummaryDto {
+  total: number;
+  valid: number;
+  invalid: number;
+  risky: number;
+  unknown: number;
+  pending: number;
 }
 
 // ============================================================================
@@ -758,6 +776,8 @@ export interface CampaignDetailDto extends CampaignSummaryDto {
   snapshot: { subject: string; bodyHtml: string; bodyText: string | null } | null;
   liveSendingBlocker: string | null;
   automationMode: CampaignAutomationMode;
+  scheduleConfig?: CampaignScheduleConfig | null;
+  nextScheduledAt?: string | null;
   sequenceSteps: SequenceStepDto[];
   templates: CampaignTemplateDto[];
   rules: CampaignRuleDto[];
@@ -777,6 +797,10 @@ export interface CampaignReviewDto {
   templateErrors: string[];
   missingFields: { email: string; contactId: string; fields: string[] }[];
   suppressed: RecipientIssue[];
+  invalid?: RecipientIssue[];
+  risky?: RecipientIssue[];
+  unknown?: RecipientIssue[];
+  verificationCounts?: { valid: number; invalid: number; risky: number; unknown: number; pending?: number };
   issueCount: number;
   sample: ReviewRecipientSample[];
   templateBreakdown: TemplateBreakdownItem[];
@@ -1206,6 +1230,13 @@ export const OverviewFilterQuerySchema = z.object({
 });
 export type OverviewFilterQuery = z.infer<typeof OverviewFilterQuerySchema>;
 
+export const FounderOfficeQueueFilterQuerySchema = z.object({
+  days: z.enum(["7", "30"]).default("7"),
+  employeeId: z.string().optional(),
+  campaignId: z.string().optional(),
+});
+export type FounderOfficeQueueFilterQuery = z.infer<typeof FounderOfficeQueueFilterQuerySchema>;
+
 export interface OutreachTypeMetricDto {
   outreachType: CampaignOutreachType;
   label: string;
@@ -1363,6 +1394,121 @@ export interface WorkspaceQueueDto {
     unknownSends: number;
     pendingApproval?: number;
     readyToSend?: number;
+  };
+}
+
+export interface DailyTeamActivitySeriesDto {
+  userId: string;
+  userName: string;
+  emailsSent: number;
+}
+
+export interface DailyTeamActivityPointDto {
+  date: string;
+  label: string;
+  totalSent: number;
+  byEmployee: DailyTeamActivitySeriesDto[];
+}
+
+export interface FounderOfficeEmployeeCampaignDto {
+  id: string;
+  name: string;
+  status: CampaignStatus;
+  assignedContacts: number;
+  uniqueReached: number;
+  emailsSent: number;
+  uniqueReplies: number;
+  pendingWork: number;
+  updatedAt: string;
+}
+
+export interface FounderOfficeTeamRowDto {
+  userId: string;
+  userName: string;
+  userEmail: string;
+  userRole: UserRole;
+  assignedContacts: number;
+  uniqueReached: number;
+  emailsSentToday: number;
+  uniqueReplies: number;
+  positiveOutcomes: number;
+  pendingWork: number;
+  campaigns: FounderOfficeEmployeeCampaignDto[];
+}
+
+export interface FounderOfficeOperationalMetricsDto {
+  emailsSentToday: number;
+  uniqueContactsReachedToday: number;
+  repliesRequiringAttention: number;
+  pendingApprovals: number;
+  failedSends: number;
+  bouncedContacts: number;
+  activeCampaignsWithPendingWork: number;
+}
+
+export interface FounderOfficeFunnelDto {
+  assigned: number;
+  uniqueReached: number;
+  uniqueReplies: number;
+  positiveOutcomes: number;
+  reachedRate: number;
+  replyRate: number;
+  positiveRate: number;
+}
+
+export interface FounderOfficeReplyQueueItemDto {
+  id: string;
+  campaignId: string;
+  campaignName: string;
+  ownerName: string | null;
+  recipientEmail: string;
+  contactName: string | null;
+  snippet: string | null;
+  status: string;
+  lastMessageAt: string;
+}
+
+export interface FounderOfficeApprovalItemDto {
+  id: string;
+  kind: "CAMPAIGN_APPROVAL" | "FOLLOW_UP_APPROVAL";
+  campaignId: string;
+  campaignName: string;
+  ownerName: string | null;
+  count: number;
+  subtitle: string;
+  link: string;
+  updatedAt: string;
+}
+
+export interface FounderOfficeGroupedExceptionDto {
+  id: string;
+  kind: "SEND_FAILURE" | "UNKNOWN_SEND" | "CAMPAIGN_PAUSED" | "OVERDUE_FOLLOW_UP";
+  campaignId: string;
+  campaignName: string;
+  ownerName: string | null;
+  count: number;
+  summary: string;
+  latestAt: string;
+  link: string;
+}
+
+export interface FounderOfficeQueueDto {
+  dailyMetrics: FounderOfficeOperationalMetricsDto;
+  dailyActivity: {
+    days: 7 | 30;
+    employees: { userId: string; userName: string }[];
+    points: DailyTeamActivityPointDto[];
+  };
+  teamActivity: FounderOfficeTeamRowDto[];
+  funnel: FounderOfficeFunnelDto;
+  queue: {
+    repliesAwaitingAction: FounderOfficeReplyQueueItemDto[];
+    pendingApprovals: FounderOfficeApprovalItemDto[];
+    groupedExceptions: FounderOfficeGroupedExceptionDto[];
+  };
+  availableFilters: {
+    employees: { id: string; name: string; role: UserRole }[];
+    campaigns: { id: string; name: string; status: CampaignStatus; ownerId: string | null }[];
   };
 }
 

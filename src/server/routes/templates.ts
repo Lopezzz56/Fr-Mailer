@@ -251,7 +251,6 @@ router.get(
 
 async function findUniqueTemplateName(baseName: string, excludeId?: string): Promise<string> {
   const trimmed = baseName.trim() || "Untitled template";
-  let candidate = trimmed;
   let counter = 2;
 
   const match = trimmed.match(/^(.*?)\s*\((\d+)\)$/);
@@ -261,14 +260,25 @@ async function findUniqueTemplateName(baseName: string, excludeId?: string): Pro
     counter = parseInt(match[2]!, 10) + 1;
   }
 
-  while (true) {
-    const existing = await prisma.template.findUnique({ where: { name: candidate } });
-    if (!existing || (excludeId && existing.id === excludeId)) {
-      return candidate;
-    }
-    candidate = `${prefix} (${counter})`;
+  const existing = await prisma.template.findMany({
+    where: {
+      OR: [{ name: trimmed }, { name: { startsWith: `${prefix} (` } }],
+    },
+    select: { id: true, name: true },
+  });
+
+  const taken = new Set(
+    existing.filter((t) => !excludeId || t.id !== excludeId).map((t) => t.name)
+  );
+
+  if (!taken.has(trimmed)) return trimmed;
+
+  let candidate = `${prefix} (${counter})`;
+  while (taken.has(candidate)) {
     counter++;
+    candidate = `${prefix} (${counter})`;
   }
+  return candidate;
 }
 
 router.post(

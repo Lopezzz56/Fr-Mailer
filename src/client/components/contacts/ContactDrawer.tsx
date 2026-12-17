@@ -5,7 +5,7 @@ import { useMutation } from "@tanstack/react-query";
 import { api, errorMessage } from "../../lib/api";
 import { useContact, useInvalidate } from "../../lib/queries";
 import { useAuth } from "../../lib/auth";
-import { contactName, formatDate, formatDateTime } from "../../lib/format";
+import { contactName, formatDate, formatDateTime, timeAgo } from "../../lib/format";
 import { CheckCircle2, AlertTriangle, ShieldCheck } from "lucide-react";
 import { SelectField, TextField } from "../ui/Field";
 import { Button } from "../ui/Button";
@@ -82,6 +82,15 @@ export function ContactDrawer({ contactId, onClose }: { contactId: string; onClo
     onSuccess: async () => {
       await invalidate("contacts", "lists");
       toast.success("Classification verified");
+    },
+    onError: (err) => setError(errorMessage(err)),
+  });
+
+  const reverifyEmail = useMutation({
+    mutationFn: () => api.post("/api/contacts/verify", { ids: [contactId], force: true }),
+    onSuccess: () => {
+      void invalidate("contacts", "lists");
+      toast.success("Email re-verified");
     },
     onError: (err) => setError(errorMessage(err)),
   });
@@ -183,6 +192,39 @@ export function ContactDrawer({ contactId, onClose }: { contactId: string; onClo
               <h3 className="text-[13px] font-semibold">Details</h3>
               <div className="grid gap-4 sm:grid-cols-2">
                 <TextField label="Email" containerClassName="sm:col-span-2" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} disabled={!editable} />
+                <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-muted/40 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="font-medium text-ink-subtle">Email verification:</span>
+                    {c.emailVerificationStatus ? (
+                      <Badge
+                        tone={
+                          c.emailVerificationStatus === "VALID"
+                            ? "success"
+                            : c.emailVerificationStatus === "INVALID"
+                            ? "danger"
+                            : c.emailVerificationStatus === "RISKY"
+                            ? "warning"
+                            : "neutral"
+                        }
+                      >
+                        {c.emailVerificationStatus}
+                      </Badge>
+                    ) : (
+                      <Badge tone="neutral">Pending verification</Badge>
+                    )}
+                    {c.emailVerificationReason && (
+                      <span className="text-ink-subtle truncate">{c.emailVerificationReason}</span>
+                    )}
+                    {c.emailVerifiedAt && (
+                      <span className="text-ink-faint">· Checked {timeAgo(c.emailVerifiedAt)}</span>
+                    )}
+                  </div>
+                  {editable && (
+                    <Button size="sm" variant="secondary" loading={reverifyEmail.isPending} onClick={() => reverifyEmail.mutate()}>
+                      Re-verify
+                    </Button>
+                  )}
+                </div>
                 {FIELDS.map((f) => (
                   <TextField key={f.key} label={f.label} value={form[f.key]} onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} disabled={!editable} />
                 ))}

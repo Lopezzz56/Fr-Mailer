@@ -19,6 +19,12 @@ import { pauseCampaign } from "./campaign-service.js";
 import { isInboxMonitoringSafe } from "./inbox-monitor.js";
 import { onStepSent } from "./sequence-service.js";
 import {
+  CampaignScheduleConfigSchema,
+  isAfterEndDate,
+  isWithinAllowedDays,
+  nextAllowedWindowTime,
+} from "../../shared/scheduling.js";
+import {
   getMailboxCredentials,
   getMailboxCredentialsByEmail,
   getPersonalMailboxCredentials,
@@ -265,7 +271,8 @@ export async function sentInLast24h(mailboxId?: string): Promise<number> {
  */
 export async function sentInLast24hForCampaign(
   campaign: { id: string; mailboxId?: string | null; fromEmail?: string | null; createdById?: string | null; fromName?: string | null },
-  dailyLimit = env.DAILY_SEND_LIMIT
+  dailyLimit = env.DAILY_SEND_LIMIT,
+  nowMs = Date.now()
 ): Promise<{ identity: MailboxIdentity; sentLast24h: number; dailyLimit: number; remainingBudget: number }> {
   const ctx = await loadMailboxLookupContext();
   const identity = resolveCampaignMailboxIdentity(campaign, ctx);
@@ -280,7 +287,7 @@ export async function sentInLast24hForCampaign(
       },
     ],
   ]);
-  const usage = await getRolling24hUsageByMailbox(ctx, Date.now(), campaignMap);
+  const usage = await getRolling24hUsageByMailbox(ctx, nowMs, campaignMap);
   const sentLast24h = usage.get(identity.key) ?? 0;
   return {
     identity,
@@ -603,10 +610,11 @@ export async function sendOneDetailed(campaign: {
     return "empty";
   }
 
-  // Re-check the campaign and the suppression list at the last moment
-  const [current, suppression] = await Promise.all([
-    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true } }),
+  // Re-check the campaign, suppression list, and email validity at the last moment
+  const [current, suppression, contactRecord] = await Promise.all([
+    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, scheduleConfig: true } }),
     prisma.suppressionEntry.findUnique({ where: { email: send.email } }),
+    prisma.contact.findUnique({ where: { email: send.email }, select: { emailVerificationStatus: true, emailVerificationReason: true } }),
   ]);
   if (current?.status !== "SENDING") {
     await prisma.send.update({
@@ -617,6 +625,12 @@ export async function sendOneDetailed(campaign: {
   }
   if (suppression && (!suppression.expiresAt || suppression.expiresAt > new Date())) {
     await prisma.send.update({ where: { id: send.id }, data: { status: "SKIPPED", skipReason: "Suppressed after approval" } });
+    await finishIfDone(campaign.id);
+    return "skipped";
+  }
+  if (contactRecord?.emailVerificationStatus === "INVALID") {
+    const skipReason = `Invalid email: ${contactRecord.emailVerificationReason ?? "Verification failed"}`;
+    await prisma.send.update({ where: { id: send.id }, data: { status: "SKIPPED", skipReason } });
     await finishIfDone(campaign.id);
     return "skipped";
   }
@@ -649,6 +663,45 @@ export async function sendOneDetailed(campaign: {
       });
       await finishIfDone(campaign.id);
       return "skipped";
+    }
+
+    // 2b. Schedule window & end-date check: hold until next permitted day/time if outside window
+    const parsedSchedule = current?.scheduleConfig
+      ? CampaignScheduleConfigSchema.safeParse(current.scheduleConfig)
+      : null;
+    if (parsedSchedule?.success) {
+      const scheduleCfg = parsedSchedule.data;
+      const now = new Date();
+      if (isAfterEndDate(now, scheduleCfg.endDate, scheduleCfg.timezone)) {
+        await prisma.send.update({
+          where: { id: send.id },
+          data: { status: "CANCELLED", skipReason: "After sequence end date" },
+        });
+        await prisma.campaignRecipientState.updateMany({
+          where: { campaignId: campaign.id, email: send.email, state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] } },
+          data: { state: "COMPLETED", nextActionAt: null, nextStepIndex: null },
+        });
+        await finishIfDone(campaign.id);
+        return "skipped";
+      }
+      const stepCfg = scheduleCfg.steps.find((s) => s.stepIndex === send.stepIndex);
+      if (stepCfg && !isWithinAllowedDays(now, stepCfg.allowedDays, scheduleCfg.timezone)) {
+        const nextWindow = nextAllowedWindowTime({
+          fromDate: now,
+          preferredTime: stepCfg.preferredTime,
+          allowedDays: stepCfg.allowedDays,
+          timezone: scheduleCfg.timezone,
+        });
+        await prisma.send.update({
+          where: { id: send.id },
+          data: { status: "PENDING", attempts: { decrement: 1 }, scheduledFor: nextWindow },
+        });
+        await prisma.campaignRecipientState.updateMany({
+          where: { campaignId: campaign.id, email: send.email, state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL"] } },
+          data: { nextActionAt: nextWindow },
+        });
+        return "deferred";
+      }
     }
 
     // 3. Inbox monitoring health check: defer if monitoring is unhealthy or stale
@@ -801,8 +854,24 @@ export async function sendOneDetailed(campaign: {
       sentByUserId: campaign.createdById ?? null,
     },
   });
-  await onStepSent(send.id).catch((err) => {
-    console.error(`[worker] onStepSent failed for send ${send.id}:`, (err as Error).message);
+  await onStepSent(send.id).catch(async (err) => {
+    const message = err instanceof Error ? err.message : "unknown follow-up scheduling error";
+    console.error(`[worker] onStepSent failed for send ${send.id}: ${message}`);
+    await Promise.allSettled([
+      prisma.send.update({
+        where: { id: send.id },
+        data: {
+          lastError: `Follow-up scheduling failed after SMTP success: ${message.slice(0, 500)}`,
+        },
+      }),
+      prisma.campaign.updateMany({
+        where: { id: campaign.id, status: "SENDING" },
+        data: {
+          status: "PAUSED",
+          pausedReason: "Follow-up scheduling failed after SMTP success. Review the campaign and retry.",
+        },
+      }),
+    ]);
   });
   await finishIfDone(campaign.id);
   return "sent";

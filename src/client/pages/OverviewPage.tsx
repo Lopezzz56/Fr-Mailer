@@ -13,10 +13,8 @@ import {
   Mail,
   Megaphone,
   MessageSquare,
-  Play,
   Plus,
   Send,
-  ShieldCheck,
   Users,
 } from "lucide-react";
 import { useAuth } from "../lib/auth";
@@ -24,6 +22,7 @@ import { useMailbox, useOverview, useWorkspaceQueue } from "../lib/queries";
 import { useTitle } from "../lib/hooks";
 import { num, plural, timeAgo } from "../lib/format";
 import { PageHeader } from "../components/ui/Navigation";
+import { FounderOfficeQueue } from "../components/overview/FounderOfficeQueue";
 import { Panel } from "../components/ui/Card";
 import { ButtonLink } from "../components/ui/Button";
 import { CampaignStatusBadge } from "../components/ui/Badge";
@@ -448,8 +447,8 @@ function TeamOutreachCard({ team }: { team: TeamOutreachMetricDto[] }) {
   );
 }
 
-function FounderOverview() {
-  useTitle("Founder Overview");
+function FounderOverview({ isFounderOffice = false }: { isFounderOffice?: boolean }) {
+  useTitle(isFounderOffice ? "Control Room" : "Founder Overview");
   const { can } = useAuth();
 
   // Filters State: Date Range | Outreach Type | Owner
@@ -522,8 +521,12 @@ function FounderOverview() {
   return (
     <>
       <PageHeader
-        title="Overview"
-        description="FocusRealm outreach performance, business outcomes, and executive alerts."
+        title={isFounderOffice ? "Control Room" : "Overview"}
+        description={
+          isFounderOffice
+            ? "Outreach performance, approvals, active campaigns, and operational alerts."
+            : "FocusRealm outreach performance, business outcomes, and executive alerts."
+        }
         actions={
           <div className="flex items-center gap-2">
             <ButtonLink to="/campaigns" variant="secondary">
@@ -820,6 +823,10 @@ function FounderOverview() {
           </div>
         </section>
 
+        {isFounderOffice && (
+          <MailboxHealthCard status={mailbox.data?.data} isPending={mailbox.isPending} isError={mailbox.isError} />
+        )}
+
         {/* Footer Statistics */}
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-ink-faint border-t border-line pt-4">
           <p>
@@ -839,278 +846,18 @@ function FounderOverview() {
 // 2. FOUNDER OFFICE — OPERATIONAL CONTROL ROOM & QUEUE
 // ============================================================================
 
-function FounderOfficeQueue() {
-  useTitle("Operational Control Room");
-  const queue = useWorkspaceQueue();
+function FounderOfficeQueueView() {
   const mailbox = useMailbox();
-
-  if (queue.isPending) return <PageLoader label="Loading control room queues…" />;
-  if (queue.isError) return <ErrorState error={queue.error} onRetry={() => queue.refetch()} />;
-
-  const data = queue.data.data;
-  const deliveryExceptions = [...data.failedSends, ...data.unknownSends];
-  const pendingApprovals = data.pendingApproval ?? [];
-  const readyToSend = data.readyToSend ?? data.campaigns.filter((c) => c.status === "APPROVED");
-
   return (
-    <>
-      <PageHeader
-        title="Queue & Control Room"
-        description="Pending approvals, delivery exceptions, scheduled follow-ups, and team mailbox operations."
-        actions={
-          <ButtonLink to="/campaigns" variant="secondary" icon={<Send className="h-4 w-4" />}>
-            All campaigns
-          </ButtonLink>
-        }
-      />
-
-      <div className="space-y-6">
-        {/* Operational Status KPI Summary Pills */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
-          <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm">
-            <span className="text-xs font-medium text-ink-subtle">Pending Approvals</span>
-            <div className="mt-1 flex items-center justify-between">
-              <span className={`text-xl font-bold ${pendingApprovals.length > 0 ? "text-amber-600" : "text-ink"}`}>
-                {num(pendingApprovals.length)}
-              </span>
-              {pendingApprovals.length > 0 ? (
-                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                  Action required
-                </span>
-              ) : (
-                <span className="text-[11px] text-ink-faint">Clear</span>
-              )}
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm">
-            <span className="text-xs font-medium text-ink-subtle">Ready to Dispatch</span>
-            <div className="mt-1 flex items-center justify-between">
-              <span className="text-xl font-bold text-ink">{num(readyToSend.length)}</span>
-              <span className="text-[11px] text-ink-faint">Approved</span>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm">
-            <span className="text-xs font-medium text-ink-subtle">Delivery Exceptions</span>
-            <div className="mt-1 flex items-center justify-between">
-              <span className={`text-xl font-bold ${deliveryExceptions.length > 0 ? "text-danger" : "text-ink"}`}>
-                {num(deliveryExceptions.length)}
-              </span>
-              {deliveryExceptions.length > 0 ? (
-                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
-                  Needs review
-                </span>
-              ) : (
-                <span className="text-[11px] text-ink-faint">Zero</span>
-              )}
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm">
-            <span className="text-xs font-medium text-ink-subtle">Follow-ups Due</span>
-            <div className="mt-1 flex items-center justify-between">
-              <span className="text-xl font-bold text-ink">{num(data.counts.dueFollowUps)}</span>
-              <span className="text-[11px] text-ink-faint">In sequence</span>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm col-span-2 sm:col-span-1">
-            <span className="text-xs font-medium text-ink-subtle">Mailbox Status</span>
-            <div className="mt-1 flex items-center gap-1.5">
-              {mailbox.data?.data.smtp.configured && mailbox.data?.data.imap.configured ? (
-                <>
-                  <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
-                  <span className="text-xs font-semibold text-success">Healthy</span>
-                </>
-              ) : (
-                <>
-                  <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
-                  <span className="text-xs font-semibold text-warning">Attention</span>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Queue 1: Pending Approvals */}
-        <Panel
-          title="Campaigns Awaiting Approval"
-          description="Campaigns created and submitted by team members requiring review before sending can start."
-          flush
-        >
-          {pendingApprovals.length > 0 ? (
-            <div className="divide-y divide-line">
-              {pendingApprovals.map((c) => (
-                <div
-                  key={c.id}
-                  className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between hover:bg-surface-muted/40 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-ink">{c.name}</span>
-                      <CampaignStatusBadge status={c.status} />
-                    </div>
-                    <p className="mt-1 text-xs text-ink-subtle">
-                      Created by <span className="font-medium text-ink">{c.createdBy?.name || "Team member"}</span> · {c.list.name} ({plural(c.list.memberCount, "recipient")}) · Template: {c.template.name}
-                    </p>
-                  </div>
-                  <ButtonLink
-                    to={`/campaigns/${c.id}?tab=review`}
-                    variant="primary"
-                    size="sm"
-                    icon={<ShieldCheck className="h-3.5 w-3.5" />}
-                  >
-                    Review & Approve
-                  </ButtonLink>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="px-5 py-6 text-center text-xs text-ink-subtle">
-              No campaigns are currently waiting for approval.
-            </div>
-          )}
-        </Panel>
-
-        {/* Queue 2: Campaigns Ready to Dispatch */}
-        {readyToSend.length > 0 && (
-          <Panel
-            title="Campaigns Ready to Dispatch"
-            description="Approved campaigns that can be started."
-            flush
-          >
-            <div className="divide-y divide-line">
-              {readyToSend.map((c) => (
-                <div
-                  key={c.id}
-                  className="flex items-center justify-between p-4 hover:bg-surface-muted/40 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <span className="text-xs font-semibold text-ink">{c.name}</span>
-                    <p className="mt-0.5 text-xs text-ink-subtle">
-                      {c.list.name} ({plural(c.list.memberCount, "recipient")}) · Approved and locked
-                    </p>
-                  </div>
-                  <ButtonLink to={`/campaigns/${c.id}`} variant="secondary" size="sm" icon={<Play className="h-3.5 w-3.5" />}>
-                    Open Campaign
-                  </ButtonLink>
-                </div>
-              ))}
-            </div>
-          </Panel>
-        )}
-
-        {/* Queue 3: Delivery Exceptions & Uncertain Sends */}
-        <Panel
-          title="Delivery Exceptions & Uncertain Sends"
-          description={`${num(data.counts.failedSends)} failed · ${num(data.counts.unknownSends)} to review`}
-          flush
-        >
-          {deliveryExceptions.length > 0 ? (
-            <div className="divide-y divide-line">
-              {deliveryExceptions.map((item) => (
-                <Link
-                  key={item.id}
-                  to={`/campaigns/${item.campaignId}?tab=recipients&filter=${item.status === "UNKNOWN" ? "unknown" : "failed"}`}
-                  className="flex items-center justify-between gap-4 p-4 text-xs hover:bg-surface-muted/40 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-ink">{item.email}</span>
-                      {item.contactName && <span className="text-ink-subtle">({item.contactName})</span>}
-                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${item.status === "FAILED" ? "bg-rose-100 text-rose-800" : "bg-amber-100 text-amber-800"}`}>
-                        {item.status}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-ink-subtle">
-                      {item.campaignName}{item.stepIndex > 0 ? ` · Step ${item.stepIndex}` : ""}
-                    </p>
-                  </div>
-                  <span className="text-ink-faint shrink-0">Resolve →</span>
-                </Link>
-              ))}
-            </div>
-          ) : (
-            <div className="px-5 py-6 text-center text-xs text-ink-subtle">
-              No failed or uncertain sends across the workspace.
-            </div>
-          )}
-        </Panel>
-
-        {/* Queue 4: Follow-ups Due */}
-        <Panel
-          title="Scheduled Follow-ups Due"
-          description={`${num(data.counts.dueFollowUps)} sequence follow-up messages due for dispatch.`}
-          flush
-        >
-          {data.dueFollowUps.length > 0 ? (
-            <div className="divide-y divide-line">
-              {data.dueFollowUps.map((item) => (
-                <Link
-                  key={item.id}
-                  to={`/campaigns/${item.campaignId}?tab=recipients&filter=scheduled`}
-                  className="flex items-center justify-between gap-4 p-4 text-xs hover:bg-surface-muted/40 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <p className="font-semibold text-ink">{item.contactName ? `${item.contactName} (${item.email})` : item.email}</p>
-                    <p className="mt-0.5 text-ink-subtle">
-                      {item.campaignName} · Follow-up touch {item.stepIndex}
-                    </p>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className="text-xs text-brand font-medium">Due now</span>
-                    {item.scheduledFor && <p className="text-[11px] text-ink-faint">{timeAgo(item.scheduledFor)}</p>}
-                  </div>
-                </Link>
-              ))}
-            </div>
-          ) : (
-            <div className="px-5 py-6 text-center text-xs text-ink-subtle">
-              No approved follow-ups are currently due.
-            </div>
-          )}
-        </Panel>
-
-        {/* Queue 5: Inbound Replies */}
-        {data.replies.length > 0 && (
-          <Panel
-            title="Inbound Replies Requiring Attention"
-            description="Recent replies detected by IMAP inbox monitoring across all campaigns."
-            flush
-          >
-            <div className="divide-y divide-line">
-              {data.replies.map((item) => (
-                <Link
-                  key={item.id}
-                  to={`/campaigns/${item.campaignId}?tab=recipients&filter=replied`}
-                  className="flex items-center justify-between gap-4 p-4 text-xs hover:bg-surface-muted/40 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-ink">{item.contactName ? `${item.contactName} (${item.email})` : item.email}</span>
-                      <ReplyClassificationBadge classification={item.classification} />
-                    </div>
-                    {item.snippet && (
-                      <p className="mt-1 text-ink-subtle line-clamp-1 italic text-[11px]">"{item.snippet}"</p>
-                    )}
-                    <p className="mt-0.5 text-[11px] text-ink-faint">
-                      {item.campaignName}{item.subject ? ` · Subj: ${item.subject}` : ""}
-                    </p>
-                  </div>
-                  {item.repliedAt && (
-                    <span className="text-[11px] text-ink-subtle shrink-0">{timeAgo(item.repliedAt)}</span>
-                  )}
-                </Link>
-              ))}
-            </div>
-          </Panel>
-        )}
-
-        {/* Mailbox Infrastructure */}
-        <MailboxHealthCard status={mailbox.data?.data} isPending={mailbox.isPending} isError={mailbox.isError} />
-      </div>
-    </>
+    <FounderOfficeQueue
+      mailboxHealthCard={
+        <MailboxHealthCard
+          status={mailbox.data?.data}
+          isPending={mailbox.isPending}
+          isError={mailbox.isError}
+        />
+      }
+    />
   );
 }
 
@@ -1297,6 +1044,6 @@ function EmployeeToday() {
 export function OverviewPage() {
   const { user } = useAuth();
   if (user?.role === "EMPLOYEE") return <EmployeeToday />;
-  if (user?.role === "FOUNDER_OFFICE") return <FounderOfficeQueue />;
+  if (user?.role === "FOUNDER_OFFICE") return <FounderOfficeQueueView />;
   return <FounderOverview />;
 }

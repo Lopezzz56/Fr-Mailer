@@ -7,6 +7,7 @@ import { audit } from "../lib/audit.js";
 import { ok } from "../lib/http.js";
 import { toListDto } from "../lib/serialize.js";
 import { assertListAccessible, assertListEditable, visibleListsWhere } from "../lib/resource-visibility.js";
+import { enqueueContactVerification } from "../services/email-verification.js";
 import { ContactListInputSchema, IdSchema, ListMembersInputSchema } from "../../shared/types.js";
 
 const router = Router();
@@ -81,6 +82,11 @@ router.post(
       data: contactIds.map((contactId) => ({ contactId, contactListId: id })),
       skipDuplicates: true,
     });
+    const addedContacts = await prisma.contact.findMany({
+      where: { id: { in: contactIds } },
+      select: { id: true, email: true, emailVerificationStatus: true, emailVerifiedAt: true },
+    });
+    enqueueContactVerification(addedContacts);
     await audit(req, { action: "list.add_members", entityType: "ContactList", entityId: id, metadata: { name: list.name, added: count } });
     ok(res, { added: count, alreadyMembers: contactIds.length - count });
   })

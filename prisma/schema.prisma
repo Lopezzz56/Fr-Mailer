@@ -100,6 +100,13 @@ enum SuppressionReason {
   DOMAIN_SUPPRESSION
 }
 
+enum EmailVerificationStatus {
+  VALID
+  INVALID
+  RISKY
+  UNKNOWN
+}
+
 enum EnrichmentStatus {
   GUESSED // proposed, not checked by a person
   VERIFIED // a person confirmed it against the evidence
@@ -164,6 +171,11 @@ model Contact {
   contactPersonaConfidence Float?
   contactPersonaStatus     EnrichmentStatus?
 
+  // Email validation & verification cache
+  emailVerificationStatus  EmailVerificationStatus?
+  emailVerificationReason  String?
+  emailVerifiedAt          DateTime?                @db.Timestamptz
+
   createdById       String?
   createdBy         User?                      @relation("ContactCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   memberships       ListMembership[]
@@ -177,6 +189,7 @@ model Contact {
   @@index([hotelSegment])
   @@index([contactPersona])
   @@index([createdById])
+  @@index([emailVerificationStatus])
   @@map("contacts")
 }
 
@@ -283,6 +296,7 @@ model Campaign {
   sendRatePerMinute Int            @default(20)
   automationMode    CampaignAutomationMode @default(APPROVAL_REQUIRED)
   outreachType      CampaignOutreachType @default(CUSTOMER_OUTREACH)
+  scheduleConfig    Json?
 
   // Frozen at approval — what recipients actually receive, regardless of later template edits
   subject     String?
