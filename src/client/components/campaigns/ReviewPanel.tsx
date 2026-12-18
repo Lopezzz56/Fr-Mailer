@@ -35,13 +35,17 @@ function IssueList<T extends { email: string }>({ title, items, render }: { titl
   );
 }
 
-export function ReviewPanel({ review, fromLine }: { review: CampaignReviewDto; fromLine: string }) {
+export function ReviewPanel({ review, fromLine, mailboxId }: { review: CampaignReviewDto; fromLine: string; mailboxId?: string | null }) {
   const [sampleIndex, setSampleIndex] = useState(0);
   const sample = review.sample[sampleIndex] ?? review.sample[0];
   const skipped = review.total - review.ready;
   const mailbox = useMailbox();
 
-  const mailboxEmail = mailbox.data?.data.smtp.fromEmail || mailbox.data?.data.smtp.user || "";
+  const assignedMailbox = mailboxId
+    ? (mailbox.data?.data.allMailboxes?.find((m) => m.id === mailboxId) ??
+       mailbox.data?.data.accessibleMailboxes?.find((m) => m.id === mailboxId))
+    : undefined;
+  const mailboxEmail = assignedMailbox?.email || mailbox.data?.data.smtp.fromEmail || mailbox.data?.data.smtp.user || "";
   const mailboxDomain = mailboxEmail.includes("@") ? mailboxEmail.split("@")[1]?.toLowerCase() : "";
   const senderEmailMatch = fromLine.match(/<([^>]+)>/);
   const senderEmail = senderEmailMatch ? senderEmailMatch[1] : fromLine;
