@@ -29,6 +29,7 @@ import {
   getMailboxCredentialsByEmail,
   getPersonalMailboxCredentials,
 } from "./personal-mailbox.js";
+import { revalidateSendAuthority } from "./sender-identity.js";
 import { downloadTemplateAttachment, storedAttachments } from "./template-storage.js";
 
 const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -44,6 +45,7 @@ interface ClaimedSend {
   stepIndex: number;
   inReplyToId: string | null;
   attachments: unknown;
+  sentByUserId?: string | null;
 }
 
 export interface MailboxIdentity {
@@ -93,6 +95,8 @@ interface ActiveCampaignRow {
   sendRatePerMinute: number;
   createdById: string | null;
   mailboxId: string | null;
+  outreachIdentityId?: string | null;
+  replyToApprovedById?: string | null;
 }
 
 export async function loadMailboxLookupContext(): Promise<MailboxLookupContext> {
@@ -535,6 +539,7 @@ export async function hasEligiblePendingWork(
 }
 
 async function claimNext(campaignId: string): Promise<ClaimedSend | null> {
+  const now = new Date();
   const rows = await prisma.$queryRaw<ClaimedSend[]>`
     UPDATE sends
        SET status = 'CLAIMED', "claimedAt" = now(), attempts = attempts + 1, "updatedAt" = now()
@@ -545,11 +550,11 @@ async function claimNext(campaignId: string): Promise<ClaimedSend | null> {
           AND ("approvedAt" IS NOT NULL OR EXISTS (
             SELECT 1 FROM campaigns WHERE id = ${campaignId} AND "automationMode" = 'AUTOMATIC'
           ))
-          AND ("scheduledFor" IS NULL OR "scheduledFor" <= now())
+          AND ("scheduledFor" IS NULL OR "scheduledFor" <= ${now})
         ORDER BY "stepIndex" ASC, "scheduledFor" ASC NULLS FIRST, "createdAt" ASC, id
         LIMIT 1
         FOR UPDATE SKIP LOCKED)
-    RETURNING id, "campaignId", email, subject, html, text, "messageId", "stepIndex", "inReplyToId", attachments`;
+    RETURNING id, "campaignId", email, subject, html, text, "messageId", "stepIndex", "inReplyToId", attachments, "sentByUserId"`;
   return rows[0] ?? null;
 }
 
@@ -603,6 +608,8 @@ export async function sendOneDetailed(campaign: {
   replyTo: string | null;
   createdById?: string | null;
   mailboxId?: string | null;
+  outreachIdentityId?: string | null;
+  replyToApprovedById?: string | null;
 }): Promise<SendOneOutcome> {
   const send = await claimNext(campaign.id);
   if (!send) {
@@ -716,16 +723,12 @@ export async function sendOneDetailed(campaign: {
     }
   }
 
-  let mailbox = null;
+  let authority: Awaited<ReturnType<typeof revalidateSendAuthority>>;
   try {
-    if (campaign.mailboxId) {
-      mailbox = await getMailboxCredentials(campaign.mailboxId, campaign.fromName);
-    } else if (campaign.fromEmail) {
-      mailbox = await getMailboxCredentialsByEmail(campaign.fromEmail, campaign.fromName);
-    }
-    if (!mailbox && campaign.createdById) {
-      mailbox = await getPersonalMailboxCredentials(campaign.createdById);
-    }
+    authority = await revalidateSendAuthority({
+      campaign,
+      initiatedByUserId: send.sentByUserId ?? campaign.createdById,
+    });
   } catch (error) {
     await prisma.send.update({ where: { id: send.id }, data: { status: "PENDING", attempts: { decrement: 1 } } });
     if (error instanceof Prisma.PrismaClientKnownRequestError && ["P2021", "P2022"].includes(error.code)) {
@@ -747,15 +750,28 @@ export async function sendOneDetailed(campaign: {
     }
     return "failed";
   }
-  if (!mailbox && !env.SMTP_USER) {
-    await prisma.send.update({ where: { id: send.id }, data: { status: "PENDING", attempts: { decrement: 1 } } });
-    await pauseCampaign(
-      null,
-      campaign.id,
-      "The campaign's authorized SpaceMail mailbox is not connected or accessible. Reconnect it in Settings before resuming."
-    );
+  if (!authority.ok) {
+    const isRevocation = [
+      "USER_INACTIVE",
+      "MAILBOX_ACCESS_REVOKED",
+      "OUTREACH_IDENTITY_REVOKED",
+      "OUTREACH_IDENTITY_NOT_APPROVED",
+      "IDENTITY_IMPERSONATION_BLOCKED",
+      "REPLY_TO_NOT_APPROVED",
+      "REPLY_TO_NOT_MONITORED",
+      "FROM_EMAIL_MISMATCH",
+    ].includes(authority.code);
+    await prisma.send.update({
+      where: { id: send.id },
+      data: isRevocation
+        ? { status: "CANCELLED", lastError: authority.reason }
+        : { status: "PENDING", attempts: { decrement: 1 }, lastError: authority.reason },
+    });
+    await pauseCampaign(null, campaign.id, authority.reason).catch(() => undefined);
     return "failed";
   }
+  const mailbox = authority.mailbox;
+  const senderSnapshot = authority.snapshot;
 
   let attachments: { filename: string; contentType: string; content: Buffer }[];
   try {
@@ -794,15 +810,15 @@ export async function sendOneDetailed(campaign: {
   }
 
   try {
-    await getTransport(mailbox ?? undefined).send({
+    await getTransport(mailbox).send({
       to: send.email,
       subject: send.subject,
       html: send.html,
       text: send.text,
       messageId: send.messageId,
-      fromName: campaign.fromName,
-      fromEmail: campaign.fromEmail,
-      replyTo: campaign.replyTo,
+      fromName: senderSnapshot.fromNameSnapshot,
+      fromEmail: senderSnapshot.fromEmailSnapshot,
+      replyTo: senderSnapshot.replyToSnapshot,
       headers,
       attachments,
     });
@@ -850,8 +866,14 @@ export async function sendOneDetailed(campaign: {
       status: "SENT",
       sentAt: new Date(),
       lastError: null,
-      mailboxId: mailbox?.accountId ?? campaign.mailboxId ?? null,
-      sentByUserId: campaign.createdById ?? null,
+      mailboxId: senderSnapshot.mailboxId,
+      sentByUserId: senderSnapshot.sentByUserId,
+      fromNameSnapshot: senderSnapshot.fromNameSnapshot,
+      fromEmailSnapshot: senderSnapshot.fromEmailSnapshot,
+      replyToSnapshot: senderSnapshot.replyToSnapshot,
+      outreachIdentityId: senderSnapshot.outreachIdentityId,
+      identityVersion: senderSnapshot.identityVersion,
+      identityApprovedById: senderSnapshot.identityApprovedById,
     },
   });
   await onStepSent(send.id).catch(async (err) => {
@@ -1083,6 +1105,8 @@ export class SendWorker {
         sendRatePerMinute: true,
         createdById: true,
         mailboxId: true,
+        outreachIdentityId: true,
+        replyToApprovedById: true,
       },
       orderBy: { startedAt: "asc" },
     });

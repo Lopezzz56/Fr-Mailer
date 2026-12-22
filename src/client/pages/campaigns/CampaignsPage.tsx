@@ -15,7 +15,7 @@ import { EmptyState, ErrorState } from "../../components/ui/Feedback";
 import { CampaignProgress } from "../../components/campaigns/CampaignProgress";
 import { type CampaignSummaryDto, CAMPAIGN_OUTREACH_TYPE_LABELS } from "@shared/types";
 
-type TabKey = "all" | "mine" | "shared" | "active" | "completed" | "draft";
+type TabKey = "all" | "review" | "active" | "paused" | "completed" | "draft" | "mine" | "shared";
 
 export function CampaignsPage() {
   useTitle("Campaigns");
@@ -24,7 +24,7 @@ export function CampaignsPage() {
   const [params, setParams] = useSearchParams();
 
   const requestedTab = params.get("tab") as TabKey | null;
-  const tab: TabKey = requestedTab && ["all", "mine", "shared", "active", "completed", "draft"].includes(requestedTab)
+  const tab: TabKey = requestedTab && ["all", "review", "active", "paused", "completed", "draft", "mine", "shared"].includes(requestedTab)
     ? requestedTab
     : "all";
   const [search, setSearch] = useState("");
@@ -32,22 +32,32 @@ export function CampaignsPage() {
 
   const all = campaigns.data?.data ?? [];
 
+  const reviewCount = all.filter((c) => c.status === "PENDING_APPROVAL").length;
+  const pausedCount = all.filter((c) => c.status === "PAUSED").length;
   const myCount = all.filter((c) => c.createdById === user?.id || c.createdBy?.id === user?.id).length;
   const sharedCount = all.filter((c) => Boolean(c.createdById && c.createdById !== user?.id)).length;
-  const activeCount = all.filter((c) => ["APPROVED", "SENDING", "PAUSED"].includes(c.status)).length;
+  const activeCount = all.filter((c) => ["APPROVED", "SENDING"].includes(c.status)).length;
   const draftCount = all.filter((c) => c.status === "DRAFT").length;
   const completedCount = all.filter((c) => c.status === "COMPLETED").length;
 
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return all.filter((c) => {
-      if (q && !c.name.toLowerCase().includes(q) && !c.list.name.toLowerCase().includes(q) && !(c.template?.name || "").toLowerCase().includes(q)) {
+      if (
+        q &&
+        !c.name.toLowerCase().includes(q) &&
+        !c.list.name.toLowerCase().includes(q) &&
+        !(c.template?.name || "").toLowerCase().includes(q) &&
+        !(c.createdBy?.name || "").toLowerCase().includes(q)
+      ) {
         return false;
       }
+      if (tab === "review") return c.status === "PENDING_APPROVAL";
+      if (tab === "paused") return c.status === "PAUSED";
       if (tab === "mine") return c.createdById === user?.id || c.createdBy?.id === user?.id;
       if (tab === "shared") return Boolean(c.createdById && c.createdById !== user?.id);
       if (tab === "draft") return c.status === "DRAFT";
-      if (tab === "active") return ["APPROVED", "SENDING", "PAUSED"].includes(c.status);
+      if (tab === "active") return ["APPROVED", "SENDING"].includes(c.status);
       if (tab === "completed") return c.status === "COMPLETED";
       return true;
     });
@@ -55,11 +65,13 @@ export function CampaignsPage() {
 
   const tabs = [
     { key: "all" as const, label: "All", count: all.length },
+    ...(reviewCount > 0 ? [{ key: "review" as const, label: "Needs Review", count: reviewCount }] : []),
+    { key: "active" as const, label: "Active", count: activeCount },
+    ...(pausedCount > 0 ? [{ key: "paused" as const, label: "Paused", count: pausedCount }] : []),
+    { key: "draft" as const, label: "Drafts", count: draftCount },
+    { key: "completed" as const, label: "Completed", count: completedCount },
     { key: "mine" as const, label: "Mine", count: myCount },
     { key: "shared" as const, label: "Shared", count: sharedCount },
-    { key: "active" as const, label: "Active", count: activeCount },
-    { key: "completed" as const, label: "Completed", count: completedCount },
-    { key: "draft" as const, label: "Drafts", count: draftCount },
   ];
 
   const columns: Column<CampaignSummaryDto>[] = [
@@ -98,17 +110,20 @@ export function CampaignsPage() {
     },
     {
       key: "owner",
-      header: "Created by",
+      header: "Owner & Sender",
       headerClassName: "hidden md:table-cell",
       className: "hidden md:table-cell",
       cell: (c) => (
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="truncate text-ink-muted">{c.createdBy?.name ?? "Team"}</span>
-          {(c.createdById === user?.id || c.createdBy?.id === user?.id) && (
-            <span className="rounded bg-surface-sunken px-1.5 py-0.5 text-[10px] font-semibold text-brand">
-              you
-            </span>
-          )}
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="truncate text-ink">{c.createdBy?.name ?? "Team"}</span>
+            {(c.createdById === user?.id || c.createdBy?.id === user?.id) && (
+              <span className="rounded bg-surface-sunken px-1.5 py-0.5 text-[10px] font-semibold text-brand">
+                you
+              </span>
+            )}
+          </div>
+          {c.pausedReason && <p className="truncate text-[11px] text-amber-600">{c.pausedReason}</p>}
         </div>
       ),
     },
@@ -138,7 +153,7 @@ export function CampaignsPage() {
 
       <Card>
         <div className="border-b border-line p-4">
-          <SearchInput value={search} onChange={setSearch} placeholder="Search campaigns or lists" className="w-full sm:max-w-sm" />
+          <SearchInput value={search} onChange={setSearch} placeholder="Search campaigns, lists, owners, or mailboxes" className="w-full sm:max-w-sm" />
         </div>
         {campaigns.isError ? (
           <ErrorState error={campaigns.error} onRetry={() => campaigns.refetch()} />

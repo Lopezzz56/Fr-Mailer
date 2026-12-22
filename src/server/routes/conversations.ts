@@ -128,7 +128,26 @@ conversationsRouter.get(
     const conversations = await prisma.conversation.findMany({
       where,
       include: {
-        messages: { orderBy: { sentAt: "asc" } },
+        messages: {
+          orderBy: { sentAt: "asc" },
+          select: {
+            id: true,
+            conversationId: true,
+            sendId: true,
+            direction: true,
+            senderEmail: true,
+            senderName: true,
+            recipientEmail: true,
+            recipientName: true,
+            subject: true,
+            snippet: true,
+            messageId: true,
+            inReplyTo: true,
+            references: true,
+            sentAt: true,
+            createdAt: true,
+          },
+        },
         campaign: { select: { id: true, name: true } },
         contact: { select: { id: true, firstName: true, lastName: true } },
         owner: { select: { id: true, name: true, email: true } },
@@ -137,7 +156,20 @@ conversationsRouter.get(
       take: 50,
     });
 
-    ok(res, conversations.map(toConversationDto));
+    ok(
+      res,
+      conversations.map((conv) =>
+        toConversationDto({
+          ...conv,
+          messages: conv.messages.map((m) => ({
+            ...m,
+            bodyText: m.snippet ?? "",
+            bodyHtml: null,
+            attachments: [],
+          })),
+        })
+      )
+    );
   })
 );
 

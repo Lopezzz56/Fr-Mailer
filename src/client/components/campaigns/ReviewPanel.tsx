@@ -193,11 +193,11 @@ export function ReviewPanel({ review, fromLine, mailboxId }: { review: CampaignR
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
                 <div>
                   <p className="font-semibold text-[13px] text-amber-900 dark:text-amber-300">
-                    Sender Domain Protection Active (SpaceMail JFE040011)
+                    Sender Identity Mismatch — Sending Blocked
                   </p>
                   <p className="mt-1 leading-relaxed text-amber-900/90 dark:text-amber-300/90">
-                    The campaign sender is set to <span className="font-mono font-medium">{senderEmail}</span>, while the active SMTP mailbox is authenticated as <span className="font-mono font-medium">{mailboxEmail}</span>.
-                    To prevent SpaceMail antispam rejection (554 5.7.1) and protect company domain reputation, the mailer will dispatch via the authenticated mailbox and automatically route all recipient responses to <span className="font-mono font-medium">{senderEmail}</span> via Reply-To.
+                    The campaign sender is set to <span className="font-mono font-medium">{senderEmail}</span>, while the connected mailbox is <span className="font-mono font-medium">{mailboxEmail}</span>.
+                    Sending is blocked until the campaign uses an authorised mailbox matching the sender identity (or an explicit Founder Office–approved Reply-To).
                   </p>
                 </div>
               </div>

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
@@ -59,6 +60,9 @@ import { NewListDialog } from "../contacts/ContactDialogs";
 import { ImportPage } from "../../pages/audience/ImportPage";
 import { TemplateEditorPage } from "../../pages/templates/TemplateEditorPage";
 import { CampaignWorkflowSteps } from "./CampaignWorkflowSteps";
+import { UnsavedChangesDialog } from "../layout/UnsavedChangesDialog";
+import { useUnsavedChanges } from "../../lib/hooks";
+import { isCampaignDirty, serializeCampaignSnapshot } from "@shared/campaign-dirty";
 import { num, plural } from "../../lib/format";
 
 export interface StudioSequenceStep {
@@ -196,6 +200,7 @@ export function AdvancedCampaignStudio({
 
   // Multi-Templates State
   const [selectedTemplates, setSelectedTemplates] = useState<SelectedTemplateItem[]>([]);
+  const [initialSnapshot, setInitialSnapshot] = useState<string | null>(null);
   const [addTemplateModalOpen, setAddTemplateModalOpen] = useState(false);
   const [templateToAddId, setTemplateToAddId] = useState("");
 
@@ -282,60 +287,83 @@ export function AdvancedCampaignStudio({
       setReplyTo(c.replyTo ?? "");
       setSendRatePerMinute(String(Math.min(c.sendRatePerMinute || 10, 10)));
 
-      if (c.templates && c.templates.length > 0) {
-        setSelectedTemplates(
-          c.templates.map((t) => ({
-            templateId: t.templateId,
-            name: t.name,
-            subject: t.subject,
-            isFallback: t.isFallback,
-            priority: t.priority,
-          }))
-        );
-      } else if (c.template) {
-        setSelectedTemplates([
-          {
-            templateId: c.template.id,
-            name: c.template.name,
-            subject: "",
-            isFallback: true,
-            priority: 0,
-          },
-        ]);
+      const initTemplates: SelectedTemplateItem[] =
+        c.templates && c.templates.length > 0
+          ? c.templates.map((t, idx) => ({
+              templateId: t.templateId,
+              name: t.name,
+              subject: t.subject,
+              isFallback: t.isFallback,
+              priority: Number.isFinite(t.priority) ? t.priority : idx,
+            }))
+          : c.template
+          ? [
+              {
+                templateId: c.template.id,
+                name: c.template.name,
+                subject: "",
+                isFallback: true,
+                priority: 0,
+              },
+            ]
+          : [];
+      setSelectedTemplates(initTemplates);
+
+      const initRules: ClientTargetingRule[] =
+        c.rules && c.rules.length > 0
+          ? c.rules.map((r) => ({
+              id: r.id,
+              templateId: r.templateId,
+              priority: r.priority,
+              hotelSegment: r.hotelSegment ?? "",
+              contactPersona: r.contactPersona ?? "",
+              city: r.city ?? "",
+              requiresVerified: r.requiresVerified,
+              minConfidence: r.minConfidence,
+              description: r.description ?? "",
+            }))
+          : [];
+      if (initRules.length > 0) {
+        setRules(initRules);
       }
 
-      if (c.rules && c.rules.length > 0) {
-        setRules(
-          c.rules.map((r) => ({
-            id: r.id,
-            templateId: r.templateId,
-            priority: r.priority,
-            hotelSegment: r.hotelSegment ?? "",
-            contactPersona: r.contactPersona ?? "",
-            city: r.city ?? "",
-            requiresVerified: r.requiresVerified,
-            minConfidence: r.minConfidence,
-            description: r.description ?? "",
-          }))
-        );
-      }
-
+      const initAutomationMode = (c.automationMode as CampaignAutomationMode) || "APPROVAL_REQUIRED";
       if (c.automationMode) {
-        setAutomationMode(c.automationMode as CampaignAutomationMode);
+        setAutomationMode(initAutomationMode);
       }
 
-      if (c.sequenceSteps && c.sequenceSteps.length > 0) {
-        setSequenceSteps(
-          c.sequenceSteps.map((s) => ({
-            stepIndex: s.stepIndex,
-            templateId: s.templateId,
-            delayDays: s.delayDays,
-            delayBusinessDaysOnly: s.delayBusinessDaysOnly,
-            subjectMode: s.subjectMode as "THREADED" | "STANDALONE",
-            purpose: s.purpose || (s.stepIndex === 0 ? "Initial outreach (Day 0)" : `Follow-up ${s.stepIndex}`),
-          }))
-        );
+      const initSequenceSteps: StudioSequenceStep[] =
+        c.sequenceSteps && c.sequenceSteps.length > 0
+          ? c.sequenceSteps.map((s) => ({
+              stepIndex: s.stepIndex,
+              templateId: s.templateId,
+              delayDays: s.delayDays,
+              delayBusinessDaysOnly: s.delayBusinessDaysOnly,
+              subjectMode: s.subjectMode as "THREADED" | "STANDALONE",
+              purpose: s.purpose || (s.stepIndex === 0 ? "Initial outreach (Day 0)" : `Follow-up ${s.stepIndex}`),
+            }))
+          : [];
+      if (initSequenceSteps.length > 0) {
+        setSequenceSteps(initSequenceSteps);
       }
+
+      setInitialSnapshot(
+        serializeCampaignSnapshot({
+          name: c.name,
+          description: c.description ?? "",
+          outreachType: c.outreachType ?? "CUSTOMER_OUTREACH",
+          contactListId: c.list.id,
+          fromName: c.fromName,
+          fromEmail: c.fromEmail ?? "",
+          mailboxId: c.mailboxId ?? "",
+          replyTo: c.replyTo ?? "",
+          sendRatePerMinute: String(Math.min(c.sendRatePerMinute || 10, 10)),
+          automationMode: initAutomationMode,
+          templates: initTemplates,
+          rules: initRules,
+          sequenceSteps: initSequenceSteps.length > 0 ? initSequenceSteps : sequenceSteps,
+        })
+      );
     }
   }, [isNew, mailboxQuery.data, mailboxQuery.isFetched, existingQuery.data, user, defaultSenderEmail]);
 
@@ -448,10 +476,13 @@ export function AdvancedCampaignStudio({
       toast.error("Campaign requires at least one template.");
       return;
     }
-    const filtered = selectedTemplates.filter((t) => t.templateId !== templateId);
-    if (!filtered.some((t) => t.isFallback) && filtered.length > 0) {
-      filtered[0]!.isFallback = true;
-    }
+    const rawFiltered = selectedTemplates.filter((t) => t.templateId !== templateId);
+    const hasFallback = rawFiltered.some((t) => t.isFallback);
+    const filtered = rawFiltered.map((t, idx) => ({
+      ...t,
+      isFallback: hasFallback ? t.isFallback : idx === 0,
+      priority: idx,
+    }));
     setSelectedTemplates(filtered);
     const newDefaultId = filtered.find((t) => t.isFallback)?.templateId ?? filtered[0]?.templateId ?? "";
     setSequenceSteps((prev) =>
@@ -859,6 +890,43 @@ export function AdvancedCampaignStudio({
     }
   };
 
+  const currentSnapshot = useMemo(
+    () =>
+      serializeCampaignSnapshot({
+        name,
+        description,
+        outreachType,
+        contactListId,
+        fromName,
+        fromEmail,
+        mailboxId,
+        replyTo,
+        sendRatePerMinute,
+        automationMode,
+        templates: selectedTemplates,
+        rules,
+        sequenceSteps,
+      }),
+    [
+      name,
+      description,
+      outreachType,
+      contactListId,
+      fromName,
+      fromEmail,
+      mailboxId,
+      replyTo,
+      sendRatePerMinute,
+      automationMode,
+      selectedTemplates,
+      rules,
+      sequenceSteps,
+    ]
+  );
+
+  const isDirty = !isNew && isCampaignDirty(initialSnapshot, currentSnapshot);
+  const unsavedBlocker = useUnsavedChanges(isDirty);
+
   // Save Campaign Mutation
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -926,6 +994,9 @@ export function AdvancedCampaignStudio({
       }
     },
     onSuccess: (campaign) => {
+      flushSync(() => {
+        setInitialSnapshot(currentSnapshot);
+      });
       void invalidate("campaigns", "overview");
       toast.success(isNew ? "Multi-template campaign created!" : "Campaign updated successfully.");
       if (onDone) {
@@ -1066,6 +1137,17 @@ export function AdvancedCampaignStudio({
               Send Test Email
             </Button>
           )}
+          {!isNew && wizardStep < 4 && (
+            <Button
+              variant={isDirty ? "primary" : "secondary"}
+              loading={saveMutation.isPending}
+              disabled={!isDirty}
+              onClick={() => saveMutation.mutate()}
+              className="w-full sm:w-auto justify-center"
+            >
+              {isDirty ? "Save Changes" : "Save"}
+            </Button>
+          )}
           {wizardStep < 4 ? (
             <Button variant="primary" icon={<ArrowRight className="h-4 w-4" />} onClick={advanceWizard}>
               Next
@@ -1078,7 +1160,7 @@ export function AdvancedCampaignStudio({
               icon={<Send className="h-4 w-4" />}
               className="w-full sm:w-auto justify-center"
             >
-              {isNew ? "Create & Review Campaign" : "Save Changes"}
+              {isNew ? "Create & Review Campaign" : isDirty ? "Save Changes" : "Save"}
             </Button>
           )}
         </div>
@@ -3052,6 +3134,7 @@ export function AdvancedCampaignStudio({
           })()}
         </Dialog>
       )}
+      <UnsavedChangesDialog blocker={unsavedBlocker} />
     </div>
   );
 }

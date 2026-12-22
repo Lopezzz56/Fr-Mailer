@@ -10,6 +10,7 @@ import { escapeHtml } from "../../shared/merge.js";
 import { createAuthToken, revokeAllSessions } from "./auth-service.js";
 import { getTransport } from "./mailer.js";
 import { emailBrandHeader } from "../lib/brand.js";
+import { deactivateUserIdentitiesAndPauseOutreach } from "./sender-identity.js";
 
 const INVITE_TTL_HOURS = 7 * 24;
 const RESET_TTL_HOURS = 24;
@@ -131,6 +132,13 @@ export async function updateUser(
   });
   if (input.status === "DISABLED" || (input.role && input.role !== user.role)) await revokeAllSessions(id);
 
+  let offboardResult: Awaited<ReturnType<typeof deactivateUserIdentitiesAndPauseOutreach>> | null = null;
+  if (input.status === "DISABLED") {
+    offboardResult = await prisma.$transaction((tx) =>
+      deactivateUserIdentitiesAndPauseOutreach(id, req.user!.id, tx)
+    );
+  }
+
   await audit(req, {
     action: "team.update",
     entityType: "User",
@@ -140,6 +148,7 @@ export async function updateUser(
       ...(input.role && input.role !== user.role ? { role: input.role } : {}),
       ...(input.status ? { status: input.status } : {}),
       ...(input.canSendWithoutApproval !== undefined ? { canSendWithoutApproval: input.canSendWithoutApproval } : {}),
+      ...(offboardResult ? { offboardResult } : {}),
     },
   });
   return updated;
@@ -194,6 +203,9 @@ export async function removeUser(req: Request, id: string) {
     // 5. Preserve contacts and lists
     await tx.contact.updateMany({ where: { createdById: id }, data: { createdById: founderId } });
     await tx.contactList.updateMany({ where: { createdById: id }, data: { createdById: founderId } });
+
+    // Revoke sender identities & pause active outreach before reassigning ownership
+    await deactivateUserIdentitiesAndPauseOutreach(id, req.user!.id, tx);
 
     // 6. Preserve campaigns and approvals
     await tx.campaign.updateMany({ where: { createdById: id }, data: { createdById: founderId } });

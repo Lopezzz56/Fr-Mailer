@@ -28,6 +28,11 @@ import {
   verifyImapMailbox,
 } from "../services/personal-mailbox.js";
 import {
+  createOrApproveOutreachIdentity,
+  listOutreachIdentities,
+  revokeOutreachIdentity,
+} from "../services/sender-identity.js";
+import {
   PaginationQuerySchema,
   ConnectMailboxInputSchema,
   AssignMailboxUserInputSchema,
@@ -339,6 +344,47 @@ mailboxRouter.post(
   })
 );
 
+/** List outreach identities (Founder / Founder Office or filtered by mailboxId) */
+mailboxRouter.get(
+  "/identities",
+  asyncHandler(async (req, res) => {
+    const mailboxId = typeof req.query.mailboxId === "string" ? IdSchema.parse(req.query.mailboxId) : undefined;
+    const identities = await listOutreachIdentities(mailboxId);
+    ok(res, { identities });
+  })
+);
+
+/** Create or approve an outreach identity (OFFICIAL_ROLE, SHARED_EMPLOYEE, PERSONAL). Founder / Founder Office only. */
+mailboxRouter.post(
+  "/identities",
+  requirePermission("settings.view"),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      mailboxId: IdSchema,
+      userId: IdSchema.optional().nullable(),
+      identityType: z.enum(["PERSONAL", "SHARED_EMPLOYEE", "OFFICIAL_ROLE"]),
+      fromName: z.string().trim().min(1).max(100),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw AppError.badRequest("INVALID_IDENTITY", "Valid mailboxId, identityType, and fromName are required.");
+    }
+    const identity = await createOrApproveOutreachIdentity(req, parsed.data);
+    ok(res, { identity });
+  })
+);
+
+/** Revoke an outreach identity. Founder / Founder Office only. */
+mailboxRouter.post(
+  "/identities/:id/revoke",
+  requirePermission("settings.view"),
+  asyncHandler(async (req, res) => {
+    const id = IdSchema.parse(req.params.id);
+    const identity = await revokeOutreachIdentity(req, id);
+    ok(res, { identity });
+  })
+);
+
 /** Assigns a user to a shared mailbox */
 mailboxRouter.post(
   "/:id/assign-user",
@@ -353,6 +399,16 @@ mailboxRouter.post(
       userId: parsed.data.userId,
       senderName: parsed.data.senderName ?? undefined,
       isDefault: parsed.data.isDefault,
+    });
+    await prisma.mailboxAccess.updateMany({
+      where: { mailboxId, userId: parsed.data.userId },
+      data: {
+        status: "APPROVED",
+        approvedById: req.user!.id,
+        approvedAt: new Date(),
+        revokedById: null,
+        revokedAt: null,
+      },
     });
     await audit(req, {
       action: "mailbox.assign_user",
@@ -389,6 +445,10 @@ mailboxRouter.delete(
     const mailboxId = IdSchema.parse(req.params.id);
     const targetUserId = IdSchema.parse(req.params.userId);
     await removeUserFromMailbox(req.user!, mailboxId, targetUserId);
+    await prisma.outreachIdentity.updateMany({
+      where: { mailboxId, userId: targetUserId, status: { not: "REVOKED" } },
+      data: { status: "REVOKED", revokedById: req.user!.id, revokedAt: new Date() },
+    });
     await audit(req, {
       action: "mailbox.unassign_user",
       entityType: "MailboxAccount",

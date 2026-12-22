@@ -68,13 +68,12 @@ class SmtpTransport implements MailTransport {
     const senderDisplayName = message.fromName?.trim() || this.mailbox?.fromName || env.SMTP_FROM_NAME || "FocusRealm";
 
     const customSenderEmail = message.fromEmail?.trim();
-    const effectiveReplyTo =
-      message.replyTo?.trim() ||
-      (customSenderEmail && customSenderEmail.toLowerCase() !== authenticatedAddress.toLowerCase()
-        ? customSenderEmail
-        : (!this.mailbox && env.SMTP_FROM_EMAIL && env.SMTP_FROM_EMAIL.toLowerCase() !== authenticatedAddress.toLowerCase()
-            ? env.SMTP_FROM_EMAIL
-            : authenticatedAddress));
+    if (this.mailbox && customSenderEmail && customSenderEmail.toLowerCase() !== authenticatedAddress.toLowerCase()) {
+      throw new Error(
+        `Sender From address (${customSenderEmail}) does not match authenticated mailbox (${authenticatedAddress}).`
+      );
+    }
+    const effectiveReplyTo = message.replyTo?.trim() || authenticatedAddress;
 
     const mailOptions = {
       from: { name: senderDisplayName, address: authenticatedAddress },

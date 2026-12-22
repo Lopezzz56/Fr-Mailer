@@ -1,7 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { AppError } from "../middleware/error-handler.js";
 
-type UserIdentity = { id: string };
+type UserIdentity = { id: string; role?: string };
 type TemplateVisibility = { id: string; scope: string; createdById: string | null };
 type ListVisibility = { id: string; createdById: string | null; isShared: boolean };
 
@@ -17,6 +17,7 @@ export function visibleTemplatesWhere(userId: string): Prisma.TemplateWhereInput
 }
 
 export function canAccessTemplate(template: TemplateVisibility, user: UserIdentity): boolean {
+  if (user.role === "FOUNDER") return true;
   return !["PERSONAL", "CAMPAIGN"].includes(template.scope) || template.createdById === user.id;
 }
 
@@ -36,6 +37,7 @@ export function visibleListsWhere(userId: string): Prisma.ContactListWhereInput 
 }
 
 export function canAccessList(list: ListVisibility, user: UserIdentity): boolean {
+  if (user.role === "FOUNDER") return true;
   return list.createdById === user.id || list.isShared;
 }
 

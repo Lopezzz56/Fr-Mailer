@@ -8,6 +8,7 @@ import * as inboxMonitor from "./inbox-monitor.js";
 import * as sequenceService from "./sequence-service.js";
 import * as config from "../config.js";
 import * as background from "./background.js";
+import * as senderIdentity from "./sender-identity.js";
 import { SendWorker, acquireLease, releaseLease, sentInLast24hForCampaign } from "./send-worker.js";
 import { runSenderCycle, kickBackground } from "./background.js";
 import { internalRouter } from "../routes/internal.js";
@@ -218,6 +219,38 @@ function setupInMemoryStore(initialNow: number) {
       groups.get(key)._count._all++;
     }
     return Array.from(groups.values());
+  }) as any);
+
+  vi.spyOn(senderIdentity, "revalidateSendAuthority").mockImplementation((async ({ campaign }: any) => {
+    const mb = mailboxes.find((m) => m.id === campaign.mailboxId || m.email === campaign.fromEmail);
+    if (!mb) {
+      return { ok: false, code: "MAILBOX_INACTIVE", reason: "No mailbox in store" };
+    }
+    return {
+      ok: true,
+      mailbox: {
+        accountId: mb.id,
+        userId: campaign.createdById ?? "user-1",
+        email: mb.email,
+        password: "secret",
+        fromName: campaign.fromName,
+        smtpHost: "mail.spacemail.com",
+        smtpPort: 465,
+        smtpSecure: true,
+        imapHost: "mail.spacemail.com",
+        imapPort: 993,
+      },
+      snapshot: {
+        sentByUserId: campaign.createdById ?? "user-1",
+        mailboxId: mb.id,
+        fromNameSnapshot: campaign.fromName,
+        fromEmailSnapshot: mb.email,
+        replyToSnapshot: campaign.replyTo ?? mb.email,
+        outreachIdentityId: campaign.outreachIdentityId ?? null,
+        identityVersion: null,
+        identityApprovedById: null,
+      },
+    };
   }) as any);
 
   vi.spyOn(prisma.send, "update").mockImplementation((async (args: any) => {

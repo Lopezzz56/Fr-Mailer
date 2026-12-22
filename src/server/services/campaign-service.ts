@@ -12,17 +12,12 @@ import type { Request } from "express";
 import prisma from "../db.js";
 import { AppError } from "../middleware/error-handler.js";
 import { audit } from "../lib/audit.js";
-import { liveSendingBlocker, smtpConfigured } from "../config.js";
+import { liveSendingBlocker } from "../config.js";
 import { contactMergeData, htmlToText, renderEmail, validateTemplate, type TemplateParts } from "../../shared/merge.js";
 import { FOUNDER_SELF_APPROVAL_ALLOWED } from "../../shared/auth.js";
 import { SUPPRESSION_REASON_LABELS, type CampaignReviewDto, type CampaignStatus } from "../../shared/types.js";
 import { getTransport, messageIdDomain } from "./mailer.js";
-import {
-  getMailboxCredentials,
-  getMailboxCredentialsByEmail,
-  getMailboxCredentialsForUser,
-  getPersonalMailboxCredentials,
-} from "./personal-mailbox.js";
+import { revalidateSendAuthority, resolveAndValidateCampaignSender } from "./sender-identity.js";
 import { unsubscribeHeaders, unsubscribeUrl, withFooter } from "./unsubscribe.js";
 
 import { selectTemplateForRecipient, type EligibleTemplate, type SelectionRule } from "./template-selection.js";
@@ -406,8 +401,12 @@ export async function reviewCampaign(id: string) {
 // Draft editing
 // ---------------------------------------------------------------------------
 
-export async function assertEditable(id: string) {
+export async function assertEditable(id: string, user?: { role?: string }) {
   const c = await getCampaignOr404(id);
+  const isReviewer = user?.role === "FOUNDER" || user?.role === "FOUNDER_OFFICE";
+  if (c.status === "PENDING_APPROVAL" && isReviewer) {
+    return c;
+  }
   if (c.status !== "DRAFT") {
     throw AppError.conflict("NOT_EDITABLE", c.status === "PENDING_APPROVAL" ? "Withdraw the approval request before editing." : "Only draft campaigns can be edited.");
   }
@@ -549,6 +548,28 @@ export async function saveRemainingAsDraft(req: Request, id: string): Promise<st
       skipDuplicates: true,
     });
 
+    let resolvedSender: Awaited<ReturnType<typeof resolveAndValidateCampaignSender>>;
+    try {
+      resolvedSender = await resolveAndValidateCampaignSender({
+        user: req.user!,
+        mailboxId: source.mailboxId,
+        fromName: req.user!.name,
+        replyTo: null,
+      });
+    } catch {
+      const userDefault = await tx.mailboxAccess.findFirst({
+        where: { userId: req.user!.id, status: "APPROVED" },
+        include: { mailbox: { select: { id: true, isActive: true } } },
+        orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+      });
+      resolvedSender = await resolveAndValidateCampaignSender({
+        user: req.user!,
+        mailboxId: userDefault?.mailbox.isActive ? userDefault.mailbox.id : null,
+        fromName: req.user!.name,
+        replyTo: null,
+      });
+    }
+
     const newCampaign = await tx.campaign.create({
       data: {
         name: `${source.name} (${uniqueSuffix})`.slice(0, 120),
@@ -556,10 +577,11 @@ export async function saveRemainingAsDraft(req: Request, id: string): Promise<st
         outreachType: source.outreachType,
         templateId: source.templateId,
         contactListId: newList.id,
-        fromName: source.fromName,
-        fromEmail: source.fromEmail,
-        mailboxId: source.mailboxId,
-        replyTo: source.replyTo,
+        fromName: resolvedSender.fromName,
+        fromEmail: resolvedSender.fromEmail,
+        mailboxId: resolvedSender.mailboxId,
+        outreachIdentityId: resolvedSender.outreachIdentityId,
+        replyTo: resolvedSender.replyTo,
         sendRatePerMinute: source.sendRatePerMinute,
         automationMode: source.automationMode,
         createdById: req.user!.id,
@@ -641,23 +663,24 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
   const user = req.user!;
   const campaignOwner = await prisma.campaign.findUnique({
     where: { id },
-    select: { createdById: true, mailboxId: true, fromEmail: true },
+    select: {
+      id: true,
+      createdById: true,
+      mailboxId: true,
+      outreachIdentityId: true,
+      fromName: true,
+      fromEmail: true,
+      replyTo: true,
+      replyToApprovedById: true,
+    },
   });
   if (!campaignOwner) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
 
-  let mailbox = null;
-  if (campaignOwner.mailboxId) {
-    mailbox = await getMailboxCredentials(campaignOwner.mailboxId);
-  } else if (campaignOwner.fromEmail) {
-    mailbox = await getMailboxCredentialsByEmail(campaignOwner.fromEmail);
+  const authority = await revalidateSendAuthority({ campaign: campaignOwner });
+  if (!authority.ok) {
+    throw AppError.conflict("MAILBOX_NOT_CONFIGURED", authority.reason);
   }
-  if (!mailbox && campaignOwner.createdById) {
-    mailbox = await getPersonalMailboxCredentials(campaignOwner.createdById);
-  }
-  if (!mailbox && !smtpConfigured) {
-    throw AppError.conflict("MAILBOX_NOT_CONFIGURED", "A connected SpaceMail mailbox is required before approval.");
-  }
-  const domain = messageIdDomain(mailbox?.email);
+  const domain = messageIdDomain(authority.mailbox.email);
   await prisma.$transaction(
     async (tx) => {
       const campaign = await getCampaignOr404(id, tx);
@@ -697,8 +720,14 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
         return {
           id: sendId,
           campaignId: id,
-          mailboxId: mailbox?.accountId ?? campaignOwner.mailboxId ?? null,
-          sentByUserId: campaignOwner.createdById ?? null,
+          mailboxId: authority.snapshot.mailboxId,
+          sentByUserId: authority.snapshot.sentByUserId,
+          fromNameSnapshot: authority.snapshot.fromNameSnapshot,
+          fromEmailSnapshot: authority.snapshot.fromEmailSnapshot,
+          replyToSnapshot: authority.snapshot.replyToSnapshot,
+          outreachIdentityId: authority.snapshot.outreachIdentityId,
+          identityVersion: authority.snapshot.identityVersion,
+          identityApprovedById: authority.snapshot.identityApprovedById,
           contactId: r.contactId,
           email: r.email,
           subject: r.rendered.subject,
@@ -754,20 +783,21 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
 async function requireCampaignMailbox(id: string): Promise<void> {
   const campaign = await prisma.campaign.findUnique({
     where: { id },
-    select: { createdById: true, mailboxId: true, fromEmail: true },
+    select: {
+      id: true,
+      createdById: true,
+      mailboxId: true,
+      outreachIdentityId: true,
+      fromName: true,
+      fromEmail: true,
+      replyTo: true,
+      replyToApprovedById: true,
+    },
   });
   if (!campaign) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
-  let mailbox = null;
-  if (campaign.mailboxId) {
-    mailbox = await getMailboxCredentials(campaign.mailboxId);
-  } else if (campaign.fromEmail) {
-    mailbox = await getMailboxCredentialsByEmail(campaign.fromEmail);
-  }
-  if (!mailbox && campaign.createdById) {
-    mailbox = await getPersonalMailboxCredentials(campaign.createdById);
-  }
-  if (!mailbox && !smtpConfigured) {
-    throw AppError.conflict("MAILBOX_NOT_CONFIGURED", "A connected SpaceMail mailbox is required before sending.");
+  const authority = await revalidateSendAuthority({ campaign });
+  if (!authority.ok) {
+    throw AppError.conflict("MAILBOX_NOT_CONFIGURED", authority.reason);
   }
 }
 
@@ -995,6 +1025,119 @@ export async function resumeCampaign(req: Request, id: string) {
   });
 }
 
+export async function reassignCampaign(
+  req: Request,
+  id: string,
+  input: {
+    ownerUserId?: string;
+    mailboxId?: string | null;
+    outreachIdentityId?: string | null;
+    fromName?: string | null;
+    replyTo?: string | null;
+    approveReplyTo?: boolean;
+    reason?: string;
+  }
+) {
+  if (req.user?.role !== "FOUNDER") {
+    throw AppError.forbidden("FOUNDER_ONLY", "Only the Founder can reassign campaign ownership or sender configuration.");
+  }
+  const campaign = await prisma.campaign.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      name: true,
+      status: true,
+      createdById: true,
+      mailboxId: true,
+      outreachIdentityId: true,
+      fromName: true,
+      fromEmail: true,
+      replyTo: true,
+    },
+  });
+  if (!campaign) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
+
+  const targetOwnerId = input.ownerUserId ?? campaign.createdById;
+  if (!targetOwnerId) {
+    throw AppError.badRequest("OWNER_REQUIRED", "A target owner user is required.");
+  }
+  const targetOwner = await prisma.user.findUnique({
+    where: { id: targetOwnerId },
+    select: { id: true, name: true, role: true, status: true },
+  });
+  if (!targetOwner || targetOwner.status !== "ACTIVE") {
+    throw AppError.badRequest("OWNER_INACTIVE", "Target campaign owner must be an active user.");
+  }
+
+  const ownerChanged = targetOwner.id !== campaign.createdById;
+  let resolvedSender: Awaited<ReturnType<typeof resolveAndValidateCampaignSender>> | null = null;
+  if (ownerChanged || input.mailboxId !== undefined || input.outreachIdentityId !== undefined || input.fromName !== undefined || input.replyTo !== undefined) {
+    resolvedSender = await resolveAndValidateCampaignSender({
+      user: { id: targetOwner.id, role: targetOwner.role as any, name: targetOwner.name },
+      mailboxId: input.mailboxId !== undefined ? input.mailboxId : campaign.mailboxId,
+      outreachIdentityId:
+        input.outreachIdentityId !== undefined
+          ? input.outreachIdentityId
+          : ownerChanged
+          ? null
+          : campaign.outreachIdentityId,
+      fromName: input.fromName !== undefined ? input.fromName : targetOwner.name,
+      fromEmail: null,
+      replyTo: input.replyTo !== undefined ? input.replyTo : campaign.replyTo,
+      approveReplyTo: input.approveReplyTo,
+    });
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.campaign.update({
+      where: { id },
+      data: {
+        createdById: targetOwner.id,
+        ...(resolvedSender
+          ? {
+              mailboxId: resolvedSender.mailboxId,
+              outreachIdentityId: resolvedSender.outreachIdentityId,
+              fromName: resolvedSender.fromName,
+              fromEmail: resolvedSender.fromEmail,
+              replyTo: resolvedSender.replyTo,
+              replyToApprovedById: resolvedSender.replyToApprovedById,
+              replyToApprovedAt: resolvedSender.replyToApprovedAt,
+            }
+          : {}),
+      },
+    });
+    // Update unsent pending sends to reflect the reassigned owner/mailbox without touching historical sent records
+    await tx.send.updateMany({
+      where: { campaignId: id, status: "PENDING" },
+      data: {
+        sentByUserId: targetOwner.id,
+        ...(resolvedSender
+          ? {
+              mailboxId: resolvedSender.mailboxId,
+              outreachIdentityId: resolvedSender.outreachIdentityId,
+            }
+          : {}),
+      },
+    });
+    await audit(
+      req,
+      {
+        action: "campaign.reassign",
+        entityType: "Campaign",
+        entityId: id,
+        metadata: {
+          previousOwnerId: campaign.createdById,
+          newOwnerId: targetOwner.id,
+          mailboxId: resolvedSender?.mailboxId ?? campaign.mailboxId,
+          outreachIdentityId: resolvedSender?.outreachIdentityId ?? campaign.outreachIdentityId,
+          reason: input.reason ?? "Founder governance reassignment",
+        },
+      },
+      tx
+    );
+  });
+}
+
 export async function cancelCampaign(req: Request, id: string) {
   await prisma.$transaction(async (tx) => {
     await transition(tx, id, ["DRAFT", "PENDING_APPROVAL", "APPROVED", "SENDING", "PAUSED"], { status: "CANCELLED", cancelledAt: new Date() }, "This campaign has already finished.");
@@ -1097,22 +1240,14 @@ export async function sendTest(
   const suppressedMap = new Map(activeSuppressions.map((s) => [s.email.toLowerCase(), s.reason]));
 
   const campaign = await getCampaignOr404(id);
-  let mailbox = null;
-  if (campaign.mailboxId) {
-    mailbox = await getMailboxCredentials(campaign.mailboxId);
-  } else if (campaign.fromEmail) {
-    mailbox = await getMailboxCredentialsByEmail(campaign.fromEmail);
-  }
-  // If campaign has no mailbox bound yet, resolve the current acting user's mailbox (e.g. Frank sending test)
-  if (!mailbox && req.user) {
-    mailbox = await getMailboxCredentialsForUser(req.user.id);
-  }
-  // Then check campaign creator's mailbox
-  if (!mailbox && campaign.createdById) {
-    mailbox = await getPersonalMailboxCredentials(campaign.createdById);
-  }
-  if (!mailbox && !smtpConfigured) {
-    throw AppError.conflict("MAILBOX_NOT_CONFIGURED", "A connected SpaceMail mailbox is required first.");
+  const authority = options?.dryRun
+    ? null
+    : await revalidateSendAuthority({
+        campaign,
+        initiatedByUserId: req.user?.id ?? campaign.createdById,
+      });
+  if (!options?.dryRun && authority && !authority.ok) {
+    throw AppError.conflict("MAILBOX_NOT_CONFIGURED", authority.reason);
   }
 
   const membership = await prisma.listMembership.findFirst({
@@ -1266,7 +1401,7 @@ export async function sendTest(
   }
 
   // Live test send
-  const transport = getTransport(mailbox ?? undefined);
+  const transport = getTransport(authority && authority.ok ? authority.mailbox : undefined);
   let testAttachments: { filename: string; contentType: string; content: Buffer }[] = [];
   if (selectedTemplate.attachments?.length) {
     try {
@@ -1293,9 +1428,9 @@ export async function sendTest(
         subject: `[Test] ${rendered.subject}`,
         html: content.html,
         text: content.text,
-        fromName: campaign.fromName,
-        fromEmail: campaign.fromEmail,
-        replyTo: campaign.replyTo,
+        fromName: authority && authority.ok ? authority.snapshot.fromNameSnapshot : campaign.fromName,
+        fromEmail: authority && authority.ok ? authority.snapshot.fromEmailSnapshot : campaign.fromEmail,
+        replyTo: authority && authority.ok ? authority.snapshot.replyToSnapshot : campaign.replyTo,
         attachments: testAttachments.length > 0 ? testAttachments : undefined,
         headers: { "X-FR-Test": "true", ...unsubscribeHeaders(unsubscribeUrl("test-preview")) },
       });

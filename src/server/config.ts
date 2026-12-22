@@ -18,6 +18,8 @@ const EnvSchema = z.object({
 
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
   SUPABASE_URL: optionalString.pipe(z.string().url().optional()),
+  SUPABASE_PUBLISHABLE_KEY: optionalString,
+  SUPABASE_SECRET_KEY: optionalString,
   SUPABASE_SERVICE_ROLE_KEY: optionalString,
   SUPABASE_STORAGE_BUCKET: optionalString.default("template-attachments"),
 
@@ -97,7 +99,8 @@ export const isServerless = Boolean(process.env.VERCEL);
 export const smtpConfigured =Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS && env.SMTP_FROM_EMAIL);
 export const imapConfigured = Boolean(env.IMAP_HOST && env.IMAP_USER && env.IMAP_PASS);
 export const aiConfigured = Boolean(env.GEMINI_API_KEY);
-export const templateStorageConfigured = Boolean(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY);
+export const supabaseStorageKey = env.SUPABASE_SECRET_KEY ?? env.SUPABASE_SERVICE_ROLE_KEY;
+export const templateStorageConfigured = Boolean(env.SUPABASE_URL && supabaseStorageKey);
 
 /** Why live sending is unavailable, or null if it is available */
 export function liveSendingBlocker(): string | null {

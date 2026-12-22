@@ -4,13 +4,14 @@ import type { Request } from "express";
 import prisma from "../db.js";
 import { approveCampaign, requestApproval, reviewCampaign } from "./campaign-service.js";
 import { hashPassword } from "./auth-service.js";
+import { encryptMailboxPassword } from "./personal-mailbox.js";
 
 const fakeReq = (user: { id: string; name: string; role: "FOUNDER" | "EMPLOYEE" }) =>
   ({ user: { ...user, email: `${user.id}@focusrealm.test`, status: "ACTIVE" }, ip: "127.0.0.1", get: () => "vitest" }) as unknown as Request;
 
 async function resetDb() {
   await prisma.$executeRawUnsafe(
-    `TRUNCATE send_events, sends, campaign_recipient_overrides, campaign_rules, campaign_templates, campaigns, campaign_members, import_batches, contact_lists, enrichments, contacts, templates, suppression_entries, audit_logs, sessions, auth_tokens, users, settings CASCADE`
+    `TRUNCATE send_events, sends, campaign_recipient_overrides, campaign_rules, campaign_templates, campaigns, campaign_members, import_batches, contact_lists, enrichments, contacts, templates, suppression_entries, audit_logs, sessions, auth_tokens, mailbox_access, outreach_identities, mailbox_accounts, users, settings CASCADE`
   );
 }
 
@@ -105,6 +106,19 @@ describe("multi-template campaigns & rule-based selection", () => {
       data: { name: "Boutique Experience", subject: "Curated Solution for {{company}}", bodyHtml: "<p>Boutique experience for {{firstName}}</p>" },
     });
 
+    const mailbox = await prisma.mailboxAccount.create({
+      data: {
+        email: "mailer@focusrealm.test",
+        fromName: "FocusRealm",
+        encryptedPassword: encryptMailboxPassword("test-pass"),
+        isActive: true,
+        lastVerifiedAt: new Date(),
+      },
+    });
+    await prisma.mailboxAccess.create({
+      data: { mailboxId: mailbox.id, userId: founder.id, senderName: founder.name, status: "APPROVED", approvedById: founder.id, approvedAt: new Date() },
+    });
+
     // 4. Create campaign with fallback template
     const campaign = await prisma.campaign.create({
       data: {
@@ -112,6 +126,8 @@ describe("multi-template campaigns & rule-based selection", () => {
         templateId: tDefault.id,
         contactListId: list.id,
         fromName: "FocusRealm",
+        fromEmail: mailbox.email,
+        mailboxId: mailbox.id,
         createdById: founder.id,
       },
     });
