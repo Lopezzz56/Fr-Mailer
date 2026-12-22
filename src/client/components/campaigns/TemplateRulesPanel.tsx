@@ -62,11 +62,6 @@ export function TemplateRulesPanel({ campaign, readOnly = false }: TemplateRules
 
   const refreshAll = async () => {
     await invalidate("campaigns");
-    await Promise.all([
-      templatesQuery.refetch(),
-      rulesQuery.refetch(),
-      overridesQuery.refetch(),
-    ]);
   };
 
   // Dialog states

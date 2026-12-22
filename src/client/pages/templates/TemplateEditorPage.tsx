@@ -25,6 +25,7 @@ import { STANDARD_FIELDS, contactMergeData, extractMergeFields, htmlToText, isPl
 import type { TemplateAttachmentDto, TemplateDto } from "@shared/types";
 import type { TemplateScope } from "@shared/auth";
 import type { TemplateDraftDto } from "@shared/template-writer";
+import { isTemplateDirty, isTemplateTextDirty } from "@shared/template-dirty";
 
 interface Draft {
   name: string;
@@ -128,16 +129,21 @@ export function TemplateEditorPage({
   const [pendingDraft, setPendingDraft] = useState<TemplateDraftDto | null>(null);
   const [attachments, setAttachments] = useState<TemplateAttachmentDto[]>([]);
   const [pendingAttachments, setPendingAttachments] = useState<File[]>([]);
+  const [pendingRemovalIds, setPendingRemovalIds] = useState<string[]>([]);
   const [createdDuringFlow, setCreatedDuringFlow] = useState(false);
   const focused = useRef<{ el: HTMLInputElement | HTMLTextAreaElement; key: "subject" | "body" | "textAlt" } | null>(null);
   const currentIdRef = useRef(effectiveId);
 
   const sigAppliedRef = useRef(false);
+  const syncedAttachmentsKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (currentIdRef.current !== effectiveId) {
       currentIdRef.current = effectiveId;
       sigAppliedRef.current = false;
+      syncedAttachmentsKeyRef.current = null;
+      setPendingAttachments([]);
+      setPendingRemovalIds([]);
       if (isNew) {
         const next = getEmptyDraft(
           user?.name,
@@ -180,24 +186,26 @@ export function TemplateEditorPage({
       setSaved(d);
     }
   }, [template.data, draft]);
+  const textDirty = isTemplateTextDirty(draft, saved);
+  const dirty = isTemplateDirty({
+    draft,
+    saved,
+    pendingAttachmentsCount: pendingAttachments.length,
+    pendingRemovalIdsCount: pendingRemovalIds.length,
+  });
+
   useEffect(() => {
-    if (template.data) setAttachments(template.data.data.attachments ?? []);
-  }, [template.data]);
+    if (!template.data) return;
+    const tpl = template.data.data;
+    const nextAttachments = tpl.attachments ?? [];
+    const syncKey = `${tpl.id}:${nextAttachments.map((a) => a.id).join(",")}`;
+    if (syncedAttachmentsKeyRef.current === null || (!dirty && syncedAttachmentsKeyRef.current !== syncKey)) {
+      syncedAttachmentsKeyRef.current = syncKey;
+      setAttachments(nextAttachments);
+    }
+  }, [template.data, dirty]);
 
   useTitle(embedded ? "New campaign" : isNew ? "New template" : (template.data?.data.name ?? "Template"));
-  const dirty = Boolean(
-    (draft &&
-      saved &&
-      (draft.name !== saved.name ||
-        draft.description !== saved.description ||
-        draft.category !== saved.category ||
-        draft.scope !== saved.scope ||
-        draft.subject !== saved.subject ||
-        draft.mode !== saved.mode ||
-        draft.body !== saved.body ||
-        draft.textAlt !== saved.textAlt)) ||
-      pendingAttachments.length > 0
-  );
   const blocker = useUnsavedChanges(dirty);
 
   // Preview recipient
@@ -232,7 +240,7 @@ export function TemplateEditorPage({
       };
       let savedTemplate = creating
         ? (await api.post<TemplateDto>("/api/templates", body)).data
-        : dirty
+        : textDirty
           ? (await api.patch<TemplateDto>(`/api/templates/${templateId}`, body)).data
           : template.data!.data;
 
@@ -241,7 +249,17 @@ export function TemplateEditorPage({
         setCreatedDuringFlow(true);
       }
 
-      for (const file of pendingAttachments) {
+      for (const attachmentId of [...pendingRemovalIds]) {
+        await api.delete(`/api/templates/${savedTemplate.id}/attachments/${attachmentId}`);
+        savedTemplate = {
+          ...savedTemplate,
+          attachments: savedTemplate.attachments.filter((item) => item.id !== attachmentId),
+        };
+        setAttachments((current) => current.filter((item) => item.id !== attachmentId));
+        setPendingRemovalIds((current) => current.filter((id) => id !== attachmentId));
+      }
+
+      for (const file of [...pendingAttachments]) {
         const form = new FormData();
         form.append("file", file);
         const uploaded = await api.upload<TemplateAttachmentDto>(`/api/templates/${savedTemplate.id}/attachments`, form);
@@ -255,9 +273,13 @@ export function TemplateEditorPage({
     },
     onSuccess: ({ template: savedTemplate, created }) => {
       const updatedDraft = { ...draft!, name: savedTemplate.name };
+      syncedAttachmentsKeyRef.current = `${savedTemplate.id}:${(savedTemplate.attachments ?? []).map((a) => a.id).join(",")}`;
       flushSync(() => {
         setDraft(updatedDraft);
         setSaved(updatedDraft);
+        setAttachments(savedTemplate.attachments ?? []);
+        setPendingRemovalIds([]);
+        setPendingAttachments([]);
       });
       queryClient.setQueryData(keys.template(savedTemplate.id), { data: savedTemplate });
       void invalidate("templates", "campaigns");
@@ -511,9 +533,10 @@ export function TemplateEditorPage({
                   onChange={(event) => {
                     const picked = Array.from(event.target.files ?? []);
                     event.target.value = "";
-                    const currentSize = attachments.reduce((sum, item) => sum + item.size, 0) +
+                    const visibleSavedAttachments = attachments.filter((item) => !pendingRemovalIds.includes(item.id));
+                    const currentSize = visibleSavedAttachments.reduce((sum, item) => sum + item.size, 0) +
                       pendingAttachments.reduce((sum, item) => sum + item.size, 0);
-                    if (attachments.length + pendingAttachments.length + picked.length > 5) {
+                    if (visibleSavedAttachments.length + pendingAttachments.length + picked.length > 5) {
                       toast.error("A template can have up to 5 attachments.");
                       return;
                     }
@@ -529,43 +552,48 @@ export function TemplateEditorPage({
                     setPendingAttachments((current) => [...current, ...picked]);
                   }}
                 />
-                {attachments.length + pendingAttachments.length > 0 ? (
-                  <ul className="flex flex-wrap gap-2">
-                    {attachments.map((attachment) => (
-                      <li key={attachment.id} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 text-xs text-ink">
-                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-ink-subtle" />
-                        <span className="max-w-[160px] truncate">{attachment.name}</span>
-                        {!readOnly && (
-                          <button
-                            type="button"
-                            className="ml-1 rounded p-0.5 text-ink-subtle hover:text-danger"
-                            aria-label={`Remove ${attachment.name}`}
-                            onClick={async () => {
-                              try {
-                                await api.delete(`/api/templates/${templateId}/attachments/${attachment.id}`);
-                                setAttachments((current) => current.filter((item) => item.id !== attachment.id));
-                                void invalidate("templates");
-                              } catch (error) {
-                                toast.error("Couldn't remove attachment", errorMessage(error));
-                              }
-                            }}
-                          >
+                {attachments.filter((item) => !pendingRemovalIds.includes(item.id)).length + pendingAttachments.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <ul className="flex flex-wrap gap-2">
+                      {attachments
+                        .filter((item) => !pendingRemovalIds.includes(item.id))
+                        .map((attachment) => (
+                          <li key={attachment.id} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 text-xs text-ink">
+                            <Paperclip className="h-3.5 w-3.5 shrink-0 text-ink-subtle" />
+                            <span className="max-w-[160px] truncate">{attachment.name}</span>
+                            {!readOnly && (
+                              <button
+                                type="button"
+                                className="ml-1 rounded p-0.5 text-ink-subtle hover:text-danger"
+                                aria-label={`Remove ${attachment.name}`}
+                                onClick={() => {
+                                  setPendingRemovalIds((current) =>
+                                    current.includes(attachment.id) ? current : [...current, attachment.id]
+                                  );
+                                }}
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            )}
+                          </li>
+                        ))}
+                      {pendingAttachments.map((file, index) => (
+                        <li key={`${file.name}-${file.lastModified}-${index}`} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface-muted px-2 py-1 text-xs text-ink">
+                          <Paperclip className="h-3.5 w-3.5 shrink-0 text-brand" />
+                          <span className="max-w-[160px] truncate">{file.name}</span>
+                          <span className="rounded bg-brand-soft px-1.5 py-0.2 text-[10px] font-medium text-brand">Will save on submit</span>
+                          <button type="button" className="ml-1 rounded p-0.5 text-ink-subtle hover:text-danger" aria-label={`Remove ${file.name}`} onClick={() => setPendingAttachments((current) => current.filter((_, i) => i !== index))}>
                             <X className="h-3 w-3" />
                           </button>
-                        )}
-                      </li>
-                    ))}
-                    {pendingAttachments.map((file, index) => (
-                      <li key={`${file.name}-${file.lastModified}-${index}`} className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface-muted px-2 py-1 text-xs text-ink">
-                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-brand" />
-                        <span className="max-w-[160px] truncate">{file.name}</span>
-                        <span className="rounded bg-brand-soft px-1.5 py-0.2 text-[10px] font-medium text-brand">Will save on submit</span>
-                        <button type="button" className="ml-1 rounded p-0.5 text-ink-subtle hover:text-danger" aria-label={`Remove ${file.name}`} onClick={() => setPendingAttachments((current) => current.filter((_, i) => i !== index))}>
-                          <X className="h-3 w-3" />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                        </li>
+                      ))}
+                    </ul>
+                    {pendingRemovalIds.length > 0 && (
+                      <p className="text-[11px] text-amber-700">
+                        {pendingRemovalIds.length} attachment{pendingRemovalIds.length === 1 ? "" : "s"} marked for removal — click Save changes to apply.
+                      </p>
+                    )}
+                  </div>
                 ) : (
                   <p className="text-xs text-ink-subtle">No attachments added to this template.</p>
                 )}

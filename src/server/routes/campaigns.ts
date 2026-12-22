@@ -14,6 +14,7 @@ import {
   assertEditable,
   cancelCampaign,
   pauseCampaign,
+  reassignCampaign,
   requestApproval,
   resolveUnknown,
   resumeCampaign,
@@ -30,6 +31,7 @@ import { CampaignScheduleConfigSchema } from "../../shared/scheduling.js";
 import { sentInLast24hForCampaign } from "../services/send-worker.js";
 import { kickBackground } from "../services/background.js";
 import { getPersonalMailboxStatus } from "../services/personal-mailbox.js";
+import { resolveAndValidateCampaignSender } from "../services/sender-identity.js";
 import { getCampaignAnalytics, recordSendOutcome } from "../services/analytics-service.js";
 import { listCampaignRecipients } from "../services/campaign-recipients.js";
 import { selectTemplateForRecipient, type EligibleTemplate, type SelectionContext } from "../services/template-selection.js";
@@ -411,35 +413,36 @@ router.post(
       assertTemplateAccessible(found, req.user!);
     }
 
-    let mailboxId: string | null = null;
-    let fromEmail: string | null = null;
-
-    if (input.mailboxId) {
-      const mailbox = await prisma.mailboxAccount.findUnique({
-        where: { id: input.mailboxId },
-        include: { accessList: true },
-      });
-      if (!mailbox) throw AppError.notFound("MAILBOX_NOT_FOUND", "Mailbox not found.");
-      const hasAccess = req.user!.role === "FOUNDER" || req.user!.role === "FOUNDER_OFFICE" || mailbox.accessList.some((a) => a.userId === req.user!.id);
-      if (!hasAccess) {
-        throw AppError.forbidden("MAILBOX_ACCESS_DENIED", "You are not authorized to send through this mailbox.");
-      }
-      mailboxId = mailbox.id;
-      fromEmail = mailbox.email;
-    } else {
+    let defaultMailboxId = input.mailboxId ?? null;
+    if (!defaultMailboxId && !input.outreachIdentityId && !input.fromEmail) {
       const userDefault = await prisma.mailboxAccess.findFirst({
-        where: { userId: req.user!.id },
-        include: { mailbox: true },
+        where: { userId: req.user!.id, status: "APPROVED" },
+        include: { mailbox: { select: { id: true, isActive: true } } },
         orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
       });
-      if (userDefault) {
-        mailboxId = userDefault.mailbox.id;
-        fromEmail = userDefault.mailbox.email;
+      if (userDefault?.mailbox.isActive) {
+        defaultMailboxId = userDefault.mailbox.id;
       } else {
         const senderMailbox = await getPersonalMailboxStatus(req.user!.id);
-        fromEmail = senderMailbox?.email ?? null;
+        if (senderMailbox?.email) {
+          const personalAccount = await prisma.mailboxAccount.findUnique({
+            where: { email: senderMailbox.email.toLowerCase() },
+            select: { id: true, isActive: true },
+          });
+          if (personalAccount?.isActive) defaultMailboxId = personalAccount.id;
+        }
       }
     }
+
+    const resolvedSender = await resolveAndValidateCampaignSender({
+      user: req.user!,
+      mailboxId: defaultMailboxId,
+      outreachIdentityId: input.outreachIdentityId,
+      fromName: input.fromName,
+      fromEmail: input.fromEmail,
+      replyTo: input.replyTo,
+      approveReplyTo: input.approveReplyTo,
+    });
 
     const campaign = await prisma.$transaction(async (tx) => {
       const created = await tx.campaign.create({
@@ -449,10 +452,13 @@ router.post(
           outreachType: input.outreachType ?? "CUSTOMER_OUTREACH",
           templateId: input.templateId,
           contactListId: input.contactListId,
-          fromName: input.fromName,
-          fromEmail,
-          mailboxId,
-          replyTo: input.replyTo,
+          fromName: resolvedSender.fromName,
+          fromEmail: resolvedSender.fromEmail,
+          mailboxId: resolvedSender.mailboxId,
+          outreachIdentityId: resolvedSender.outreachIdentityId,
+          replyTo: resolvedSender.replyTo,
+          replyToApprovedById: resolvedSender.replyToApprovedById,
+          replyToApprovedAt: resolvedSender.replyToApprovedAt,
           sendRatePerMinute: input.sendRatePerMinute,
           automationMode: input.automationMode ?? "APPROVAL_REQUIRED",
           createdById: req.user!.id,
@@ -555,7 +561,7 @@ router.patch(
   asyncHandler(async (req, res) => {
     const id = IdSchema.parse(req.params.id);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     const input = CampaignInputSchema.partial().parse(req.body);
     const current = await prisma.campaign.findUniqueOrThrow({ where: { id } });
     if (input.templateId && input.templateId !== current.templateId) {
@@ -590,25 +596,55 @@ router.patch(
       }
     }
 
-    await prisma.$transaction(async (tx) => {
-      const { templates, rules, sequenceSteps, ...baseData } = input;
-      if (baseData.mailboxId !== undefined) {
-        if (baseData.mailboxId) {
-          const mailbox = await tx.mailboxAccount.findUnique({
-            where: { id: baseData.mailboxId },
-            include: { accessList: true },
-          });
-          if (!mailbox) throw AppError.notFound("MAILBOX_NOT_FOUND", "Mailbox not found.");
-          const hasAccess = req.user!.role === "FOUNDER" || req.user!.role === "FOUNDER_OFFICE" || mailbox.accessList.some((a) => a.userId === req.user!.id);
-          if (!hasAccess) {
-            throw AppError.forbidden("MAILBOX_ACCESS_DENIED", "You are not authorized to send through this mailbox.");
-          }
-          baseData.fromEmail = mailbox.email;
-        } else {
-          baseData.mailboxId = null;
-        }
+    const hasSenderUpdate =
+      input.mailboxId !== undefined ||
+      input.outreachIdentityId !== undefined ||
+      input.fromName !== undefined ||
+      input.fromEmail !== undefined ||
+      input.replyTo !== undefined ||
+      input.approveReplyTo !== undefined;
+
+    let resolvedSenderUpdate: Awaited<ReturnType<typeof resolveAndValidateCampaignSender>> | null = null;
+    if (hasSenderUpdate) {
+      const existingSender = await prisma.campaign.findUnique({
+        where: { id },
+        select: { mailboxId: true, outreachIdentityId: true, fromName: true, fromEmail: true, replyTo: true },
+      });
+      if (existingSender) {
+        resolvedSenderUpdate = await resolveAndValidateCampaignSender({
+          user: req.user!,
+          mailboxId: input.mailboxId !== undefined ? input.mailboxId : existingSender.mailboxId,
+          outreachIdentityId:
+            input.outreachIdentityId !== undefined ? input.outreachIdentityId : existingSender.outreachIdentityId,
+          fromName: input.fromName !== undefined ? input.fromName : existingSender.fromName,
+          fromEmail: input.fromEmail !== undefined ? input.fromEmail : existingSender.fromEmail,
+          replyTo: input.replyTo !== undefined ? input.replyTo : existingSender.replyTo,
+          approveReplyTo: input.approveReplyTo,
+        });
       }
-      await tx.campaign.update({ where: { id }, data: baseData });
+    }
+
+    await prisma.$transaction(async (tx) => {
+      const { templates, rules, sequenceSteps, approveReplyTo: _approveReplyTo, ...baseData } = input;
+      if (resolvedSenderUpdate) {
+        baseData.mailboxId = resolvedSenderUpdate.mailboxId;
+        baseData.outreachIdentityId = resolvedSenderUpdate.outreachIdentityId;
+        baseData.fromName = resolvedSenderUpdate.fromName;
+        baseData.fromEmail = resolvedSenderUpdate.fromEmail;
+        baseData.replyTo = resolvedSenderUpdate.replyTo;
+      }
+      await tx.campaign.update({
+        where: { id },
+        data: {
+          ...baseData,
+          ...(resolvedSenderUpdate
+            ? {
+                replyToApprovedById: resolvedSenderUpdate.replyToApprovedById,
+                replyToApprovedAt: resolvedSenderUpdate.replyToApprovedAt,
+              }
+            : {}),
+        },
+      });
 
       if (sequenceSteps) {
         await tx.campaignSequenceStep.deleteMany({ where: { campaignId: id } });
@@ -669,7 +705,15 @@ router.patch(
       }
     });
 
-    await audit(req, { action: "campaign.update", entityType: "Campaign", entityId: id, metadata: { fields: Object.keys(input) } });
+    await audit(req, {
+      action: current.status === "PENDING_APPROVAL" ? "campaign.review_edit" : "campaign.update",
+      entityType: "Campaign",
+      entityId: id,
+      metadata: {
+        fields: Object.keys(input),
+        statusDuringEdit: current.status,
+      },
+    });
     ok(res, await loadDetail(id, req.user!, "VIEW"));
   })
 );
@@ -683,13 +727,16 @@ router.post(
     let name = `${source.name} (copy)`;
     for (let n = 2; await prisma.campaign.findUnique({ where: { name } }); n++) name = `${source.name} (copy ${n})`;
     const userDefault = await prisma.mailboxAccess.findFirst({
-      where: { userId: req.user!.id },
-      include: { mailbox: true },
+      where: { userId: req.user!.id, status: "APPROVED" },
+      include: { mailbox: { select: { id: true, isActive: true } } },
       orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
     });
-    const fallbackMailbox = await getPersonalMailboxStatus(req.user!.id);
-    const mailboxId = userDefault?.mailbox.id ?? null;
-    const fromEmail = userDefault?.mailbox.email ?? fallbackMailbox?.email ?? null;
+    const resolvedSender = await resolveAndValidateCampaignSender({
+      user: req.user!,
+      mailboxId: userDefault?.mailbox.isActive ? userDefault.mailbox.id : null,
+      fromName: req.user!.name,
+      replyTo: null,
+    });
     const copy = await prisma.campaign.create({
       data: {
         name,
@@ -697,10 +744,11 @@ router.post(
         outreachType: (source as any).outreachType ?? "CUSTOMER_OUTREACH",
         templateId: source.template.id,
         contactListId: source.list.id,
-        fromName: source.fromName,
-        fromEmail,
-        mailboxId,
-        replyTo: source.replyTo,
+        fromName: resolvedSender.fromName,
+        fromEmail: resolvedSender.fromEmail,
+        mailboxId: resolvedSender.mailboxId,
+        outreachIdentityId: resolvedSender.outreachIdentityId,
+        replyTo: resolvedSender.replyTo,
         sendRatePerMinute: source.sendRatePerMinute,
         createdById: req.user!.id,
       },
@@ -747,7 +795,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const id = IdSchema.parse(req.params.id);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     const input = CampaignTemplateInputSchema.parse(req.body);
     const template = await prisma.template.findUnique({ where: { id: input.templateId } });
     assertTemplateAccessible(template, req.user!);
@@ -774,7 +822,7 @@ router.delete(
     const id = IdSchema.parse(req.params.id);
     const templateId = IdSchema.parse(req.params.templateId);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     const campaign = await prisma.campaign.findUniqueOrThrow({ where: { id }, include: { campaignTemplates: true } });
     if (campaign.templateId === templateId && campaign.campaignTemplates.length <= 1) {
       throw AppError.badRequest("LAST_TEMPLATE", "A campaign must have at least one template.");
@@ -804,7 +852,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const id = IdSchema.parse(req.params.id);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     const input = CampaignRuleInputSchema.parse(req.body);
     const template = await prisma.template.findUnique({ where: { id: input.templateId } });
     assertTemplateAccessible(template, req.user!);
@@ -835,7 +883,7 @@ router.put(
     const id = IdSchema.parse(req.params.id);
     const ruleId = IdSchema.parse(req.params.ruleId);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     const input = CampaignRuleInputSchema.partial().parse(req.body);
     if (input.templateId) {
       const template = await prisma.template.findUnique({ where: { id: input.templateId } });
@@ -857,7 +905,7 @@ router.delete(
     const id = IdSchema.parse(req.params.id);
     const ruleId = IdSchema.parse(req.params.ruleId);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     await prisma.campaignRule.delete({ where: { id: ruleId, campaignId: id } });
     await audit(req, { action: "campaign.rule_delete", entityType: "CampaignRule", entityId: ruleId });
     ok(res, await loadDetail(id, req.user!, "VIEW"));
@@ -899,7 +947,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const id = IdSchema.parse(req.params.id);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     const input = CampaignRecipientOverrideInputSchema.parse(req.body);
 
     const campaign = await prisma.campaign.findUnique({ where: { id } });
@@ -1101,7 +1149,7 @@ router.delete(
     const id = IdSchema.parse(req.params.id);
     const contactId = IdSchema.parse(req.params.contactId);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id);
+    await assertEditable(id, req.user);
     await prisma.campaignRecipientOverride.deleteMany({ where: { campaignId: id, contactId } });
     await audit(req, { action: "campaign.override_remove", entityType: "Campaign", entityId: id, metadata: { contactId } });
     ok(res, await loadDetail(id, req.user!, "VIEW"));
@@ -1317,6 +1365,26 @@ router.post("/:id/pause", control((req, id) => pauseCampaign(req, id)));
 router.post("/:id/resume", control(async (req, id) => { await resumeCampaign(req, id); kickBackground(); }));
 router.post("/:id/cancel", control(cancelCampaign));
 router.post("/:id/retry-failed", control(async (req, id) => { await retryFailed(req, id); kickBackground(); }));
+
+router.post(
+  "/:id/reassign",
+  requirePermission("campaigns.manage"),
+  asyncHandler(async (req, res) => {
+    const id = IdSchema.parse(req.params.id);
+    const schema = z.object({
+      ownerUserId: IdSchema.optional(),
+      mailboxId: IdSchema.optional().nullable(),
+      outreachIdentityId: IdSchema.optional().nullable(),
+      fromName: z.string().trim().min(1).max(100).optional().nullable(),
+      replyTo: z.string().trim().email().optional().nullable(),
+      approveReplyTo: z.boolean().optional(),
+      reason: z.string().trim().max(300).optional(),
+    });
+    const parsed = schema.parse(req.body ?? {});
+    await reassignCampaign(req, id, parsed);
+    ok(res, await loadDetail(id, req.user!, "VIEW"));
+  })
+);
 
 router.post(
   "/:id/return-to-draft",

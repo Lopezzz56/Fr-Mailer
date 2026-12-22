@@ -100,6 +100,18 @@ enum SuppressionReason {
   DOMAIN_SUPPRESSION
 }
 
+enum OutreachIdentityType {
+  PERSONAL
+  SHARED_EMPLOYEE
+  OFFICIAL_ROLE
+}
+
+enum OutreachIdentityStatus {
+  PENDING
+  APPROVED
+  REVOKED
+}
+
 enum EmailVerificationStatus {
   VALID
   INVALID
@@ -291,8 +303,12 @@ model Campaign {
   fromName          String
   fromEmail         String?
   replyTo           String?
+  replyToApprovedById String?
+  replyToApprovedAt   DateTime? @db.Timestamptz
   mailboxId         String?
   mailbox           MailboxAccount? @relation(fields: [mailboxId], references: [id], onDelete: SetNull)
+  outreachIdentityId String?
+  outreachIdentity  OutreachIdentity? @relation(fields: [outreachIdentityId], references: [id], onDelete: SetNull)
   sendRatePerMinute Int            @default(20)
   automationMode    CampaignAutomationMode @default(APPROVAL_REQUIRED)
   outreachType      CampaignOutreachType @default(CUSTOMER_OUTREACH)
@@ -387,10 +403,16 @@ model Send {
   approvedAt       DateTime?      @db.Timestamptz
   inReplyToId      String?
   isCustom         Boolean        @default(false)
-  mailboxId        String?
-  mailbox          MailboxAccount? @relation(fields: [mailboxId], references: [id], onDelete: SetNull)
-  sentByUserId     String?
-  sentByUser       User?          @relation("SendSentBy", fields: [sentByUserId], references: [id], onDelete: SetNull)
+  mailboxId          String?
+  mailbox            MailboxAccount? @relation(fields: [mailboxId], references: [id], onDelete: SetNull)
+  sentByUserId       String?
+  sentByUser         User?          @relation("SendSentBy", fields: [sentByUserId], references: [id], onDelete: SetNull)
+  fromNameSnapshot   String?
+  fromEmailSnapshot  String?
+  replyToSnapshot    String?
+  outreachIdentityId String?
+  identityVersion    Int?
+  identityApprovedById String?
   createdAt        DateTime       @default(now()) @db.Timestamptz
   updatedAt        DateTime       @updatedAt @db.Timestamptz
 
@@ -609,6 +631,7 @@ model User {
   contactListsCreated    ContactList[]          @relation("ContactListCreatedBy")
   mailboxAccount         UserMailbox?
   mailboxAccess          MailboxAccess[]        @relation("UserMailboxAccess")
+  outreachIdentities     OutreachIdentity[]     @relation("UserOutreachIdentities")
   sendsInitiated         Send[]                 @relation("SendSentBy")
   conversationsOwned     Conversation[]         @relation("ConversationOwner")
 
@@ -621,11 +644,13 @@ model MailboxAccount {
   email              String   @unique @db.Citext
   fromName           String
   encryptedPassword  String
+  isActive           Boolean  @default(true)
   lastVerifiedAt     DateTime @db.Timestamptz
   createdAt          DateTime @default(now()) @db.Timestamptz
   updatedAt          DateTime @updatedAt @db.Timestamptz
 
   accessList         MailboxAccess[]
+  identities         OutreachIdentity[]
   campaigns          Campaign[]
   sends              Send[]
 
@@ -633,20 +658,49 @@ model MailboxAccount {
 }
 
 model MailboxAccess {
-  id                 String         @id @default(cuid())
+  id                 String                 @id @default(cuid())
   mailboxId          String
-  mailbox            MailboxAccount @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+  mailbox            MailboxAccount         @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
   userId             String
-  user               User           @relation("UserMailboxAccess", fields: [userId], references: [id], onDelete: Cascade)
+  user               User                   @relation("UserMailboxAccess", fields: [userId], references: [id], onDelete: Cascade)
   senderName         String?
-  isDefault          Boolean        @default(false)
-  createdAt          DateTime       @default(now()) @db.Timestamptz
-  updatedAt          DateTime       @updatedAt @db.Timestamptz
+  isDefault          Boolean                @default(false)
+  status             OutreachIdentityStatus @default(APPROVED)
+  approvedById       String?
+  approvedAt         DateTime?              @db.Timestamptz
+  revokedById        String?
+  revokedAt          DateTime?              @db.Timestamptz
+  createdAt          DateTime               @default(now()) @db.Timestamptz
+  updatedAt          DateTime               @updatedAt @db.Timestamptz
 
   @@unique([mailboxId, userId])
   @@index([userId])
   @@index([mailboxId])
   @@map("mailbox_access")
+}
+
+model OutreachIdentity {
+  id           String                 @id @default(cuid())
+  mailboxId    String
+  mailbox      MailboxAccount         @relation(fields: [mailboxId], references: [id], onDelete: Cascade)
+  userId       String?
+  user         User?                  @relation("UserOutreachIdentities", fields: [userId], references: [id], onDelete: Cascade)
+  identityType OutreachIdentityType   @default(SHARED_EMPLOYEE)
+  fromName     String
+  status       OutreachIdentityStatus @default(PENDING)
+  version      Int                    @default(1)
+  approvedById String?
+  approvedAt   DateTime?              @db.Timestamptz
+  revokedById  String?
+  revokedAt    DateTime?              @db.Timestamptz
+  createdAt    DateTime               @default(now()) @db.Timestamptz
+  updatedAt    DateTime               @updatedAt @db.Timestamptz
+
+  campaigns    Campaign[]
+
+  @@index([mailboxId, status])
+  @@index([userId, status])
+  @@map("outreach_identities")
 }
 
 model UserMailbox {

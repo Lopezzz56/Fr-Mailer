@@ -1,4 +1,4 @@
-import { env, templateStorageConfigured } from "../config.js";
+import { env, supabaseStorageKey, templateStorageConfigured } from "../config.js";
 import { AppError } from "../middleware/error-handler.js";
 
 export interface StoredTemplateAttachment {
@@ -17,10 +17,18 @@ function objectUrl(path: string): string {
 }
 
 function bucketUrl(): string {
-  if (!templateStorageConfigured || !env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+  if (!templateStorageConfigured || !env.SUPABASE_URL || !supabaseStorageKey) {
     throw new AppError("TEMPLATE_STORAGE_UNAVAILABLE", "Template attachments are unavailable until Supabase Storage is configured.", 503);
   }
   return `${env.SUPABASE_URL.replace(/\/+$/, "")}/storage/v1/object/${encodeURIComponent(env.SUPABASE_STORAGE_BUCKET)}`;
+}
+
+function storageAuthHeaders(): Record<string, string> {
+  const key = supabaseStorageKey!;
+  // New Supabase sb_secret_* keys are not JWTs; only send Bearer for legacy JWT service_role keys.
+  return key.split(".").length === 3
+    ? { apikey: key, Authorization: `Bearer ${key}` }
+    : { apikey: key };
 }
 
 async function storageRequest(path: string, init: RequestInit): Promise<Response> {
@@ -29,8 +37,7 @@ async function storageRequest(path: string, init: RequestInit): Promise<Response
       ...init,
       signal: AbortSignal.timeout(20_000),
       headers: {
-        apikey: env.SUPABASE_SERVICE_ROLE_KEY!,
-        Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY!}`,
+        ...storageAuthHeaders(),
         ...init.headers,
       },
     });
@@ -67,8 +74,7 @@ export async function deleteTemplateAttachmentObject(path: string): Promise<void
       method: "DELETE",
       signal: AbortSignal.timeout(20_000),
       headers: {
-        apikey: env.SUPABASE_SERVICE_ROLE_KEY!,
-        Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY!}`,
+        ...storageAuthHeaders(),
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ prefixes: [path] }),

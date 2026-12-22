@@ -14,6 +14,7 @@ import {
 } from "./campaign-service.js";
 import { getCampaignAnalytics, recordSendOutcome } from "./analytics-service.js";
 import { setTransport, type MailTransport, type OutgoingMessage } from "./mailer.js";
+import { encryptMailboxPassword } from "./personal-mailbox.js";
 
 class FakeTransport implements MailTransport {
   public sent: OutgoingMessage[] = [];
@@ -28,6 +29,7 @@ class FakeTransport implements MailTransport {
 describe("FocusRealm Mail Merge Verification Suite", () => {
   let fakeTransport: FakeTransport;
   let testUser: { id: string; email: string; name: string; role: any };
+  let testMailbox: { id: string; email: string };
 
   beforeEach(async () => {
     fakeTransport = new FakeTransport();
@@ -40,6 +42,29 @@ describe("FocusRealm Mail Merge Verification Suite", () => {
         name: "Test Verifier",
         role: "FOUNDER",
         status: "ACTIVE",
+      },
+    });
+    testMailbox = await prisma.mailboxAccount.upsert({
+      where: { email: "verifier-mailer@focusrealm.test" },
+      update: { isActive: true },
+      create: {
+        email: "verifier-mailer@focusrealm.test",
+        fromName: "FocusRealm Verifier",
+        encryptedPassword: encryptMailboxPassword("test-pass"),
+        isActive: true,
+        lastVerifiedAt: new Date(),
+      },
+    });
+    await prisma.mailboxAccess.upsert({
+      where: { mailboxId_userId: { mailboxId: testMailbox.id, userId: testUser.id } },
+      update: { status: "APPROVED", approvedById: testUser.id, approvedAt: new Date(), revokedById: null, revokedAt: null },
+      create: {
+        mailboxId: testMailbox.id,
+        userId: testUser.id,
+        senderName: testUser.name,
+        status: "APPROVED",
+        approvedById: testUser.id,
+        approvedAt: new Date(),
       },
     });
   });
@@ -231,6 +256,9 @@ describe("FocusRealm Mail Merge Verification Suite", () => {
         templateId: tFallback.id,
         contactListId: list.id,
         fromName: "FocusRealm Team",
+        fromEmail: testMailbox.email,
+        mailboxId: testMailbox.id,
+        createdById: testUser.id,
         status: "DRAFT",
         campaignTemplates: {
           create: [
@@ -423,18 +451,27 @@ describe("FocusRealm Mail Merge Verification Suite", () => {
         templateId: template.id,
         contactListId: list.id,
         fromName: "FocusRealm Safe Sender",
+        fromEmail: testMailbox.email,
+        mailboxId: testMailbox.id,
+        createdById: testUser.id,
         status: "DRAFT",
       },
     });
 
-    // 0. Rejection of unapproved test recipients
-    await expect(
-      sendTest(
-        { user: testUser, ip: "127.0.0.1", get: () => "vitest" } as any,
-        campaign.id,
-        ["unauthorized@outside.test"]
-      )
-    ).rejects.toThrow("Test sending is restricted to permitted test recipients only");
+    // 0. Rejection of unapproved test recipients (ignore wildcard in local .env during this check)
+    const prevAllowed = process.env.ALLOWED_TEST_RECIPIENTS;
+    delete process.env.ALLOWED_TEST_RECIPIENTS;
+    try {
+      await expect(
+        sendTest(
+          { user: testUser, ip: "127.0.0.1", get: () => "vitest" } as any,
+          campaign.id,
+          ["unauthorized@outside.test"]
+        )
+      ).rejects.toThrow("Test sending is restricted to permitted test recipients only");
+    } finally {
+      if (prevAllowed !== undefined) process.env.ALLOWED_TEST_RECIPIENTS = prevAllowed;
+    }
 
     // 1. Dry run execution
     const dryRunRes = await sendTest(
@@ -501,6 +538,9 @@ describe("FocusRealm Mail Merge Verification Suite", () => {
         templateId: templateA.id,
         contactListId: list.id,
         fromName: "FocusRealm Analytics",
+        fromEmail: testMailbox.email,
+        mailboxId: testMailbox.id,
+        createdById: testUser.id,
         status: "SENDING",
       },
     });
@@ -596,7 +636,7 @@ describe("FocusRealm Mail Merge Verification Suite", () => {
     expect(analytics.providerAcceptedCount).toBe(2); // s1 and s2
     expect(analytics.bouncedCount).toBe(1); // s3
     expect(analytics.repliedCount).toBe(1); // s1
-    expect(analytics.positiveRepliesCount).toBe(1); // s1
+    expect(analytics.positiveRepliesCount).toBe(0); // s1 is counted in meetingsBookedCount
     expect(analytics.meetingsBookedCount).toBe(1); // s1
 
     // Rates verified against provider-accepted denominator (2)

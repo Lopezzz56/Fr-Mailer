@@ -18,6 +18,7 @@ import {
   Users,
 } from "lucide-react";
 import { useAuth } from "../lib/auth";
+import { cn } from "../lib/cn";
 import { useMailbox, useOverview, useWorkspaceQueue } from "../lib/queries";
 import { useTitle } from "../lib/hooks";
 import { num, plural, timeAgo } from "../lib/format";
@@ -455,6 +456,9 @@ function FounderOverview({ isFounderOffice = false }: { isFounderOffice?: boolea
   const [dateRange, setDateRange] = useState<"7d" | "30d" | "90d" | "all">("30d");
   const [outreachType, setOutreachType] = useState<string>("");
   const [ownerId, setOwnerId] = useState<string>("");
+  const [attentionTab, setAttentionTab] = useState<"ALL" | "ISSUES" | "APPROVALS" | "REPLIES" | "FOLLOW_UPS">("ALL");
+  const [showAllDelivery, setShowAllDelivery] = useState(false);
+  const [showAllAttention, setShowAllAttention] = useState(false);
 
   const filters: OverviewFilterQuery = {
     dateRange,
@@ -490,9 +494,64 @@ function FounderOverview({ isFounderOffice = false }: { isFounderOffice?: boolea
 
   const periodLabel = dateRange === "7d" ? "prior 7d" : dateRange === "90d" ? "prior 90d" : dateRange === "all" ? "prior all" : "prior 30d";
 
-  // Actionable Attention Items
+  // Actionable Attention Items (sorted by backend priority, grouped cleanly in UI)
   const attentionItems: AttentionItemDto[] = data.actionableAttention ?? [];
+  const mailboxAlertItems: AttentionItemDto[] = [
+    ...(mailbox.isError
+      ? [
+          {
+            id: "mailbox-health-error",
+            type: "MAILBOX_ISSUE" as const,
+            severity: "high" as const,
+            title: "Mailbox connection health check failed",
+            subtitle: "Verify your SpaceMail SMTP/IMAP credentials in Settings.",
+            link: "/settings/mailbox",
+            linkLabel: "Configure settings",
+          },
+        ]
+      : []),
+    ...mailboxIssues.map((issue, idx) => ({
+      id: `mailbox-issue-${idx}`,
+      type: "MAILBOX_ISSUE" as const,
+      severity: "high" as const,
+      title: issue,
+      subtitle: "Mailbox configuration requires attention before sending.",
+      link: "/settings/mailbox",
+      linkLabel: "Resolve in Settings",
+    })),
+    ...attentionItems.filter((i) => i.type === "MAILBOX_ISSUE"),
+  ];
+  const deliveryItems = attentionItems.filter((i) => i.type === "DELIVERY_EXCEPTION");
+  const approvalItems = attentionItems.filter((i) => i.type === "PENDING_APPROVAL");
+  const replyItems = attentionItems.filter((i) => i.type === "UNANSWERED_REPLY");
+  const followUpItems = attentionItems.filter(
+    (i) => i.type === "OVERDUE_FOLLOW_UP" || i.type === "MEETING_COORDINATION" || i.type === "OVERDUE_ACTION"
+  );
+
+  const issueCount = mailboxAlertItems.length + deliveryItems.length;
   const totalAttentionCount = attentionItems.length + mailboxIssues.length + (mailbox.isError ? 1 : 0);
+
+  // Build flat prioritized rows for the selected tab (keeping >1 delivery issues collapsible in ALL/ISSUES)
+  const collapseDelivery = (attentionTab === "ALL" || attentionTab === "ISSUES") && deliveryItems.length > 1;
+  const flatTabItems: AttentionItemDto[] =
+    attentionTab === "ISSUES"
+      ? [...mailboxAlertItems, ...(collapseDelivery ? [] : deliveryItems)]
+      : attentionTab === "APPROVALS"
+      ? approvalItems
+      : attentionTab === "REPLIES"
+      ? replyItems
+      : attentionTab === "FOLLOW_UPS"
+      ? followUpItems
+      : [
+          ...mailboxAlertItems,
+          ...(collapseDelivery ? [] : deliveryItems),
+          ...approvalItems,
+          ...replyItems,
+          ...followUpItems,
+        ];
+
+  const visibleAttentionItems = showAllAttention ? flatTabItems : flatTabItems.slice(0, 5);
+  const hiddenAttentionCount = Math.max(0, flatTabItems.length - visibleAttentionItems.length);
 
   // Outreach Funnel
   const funnel: OutreachFunnelDto = data.funnel ?? {
@@ -672,7 +731,7 @@ function FounderOverview({ isFounderOffice = false }: { isFounderOffice?: boolea
 
         {/* 6. Prioritized Needs Attention Section */}
         <section aria-label="Needs Attention">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold text-ink">Needs Attention</h2>
               {totalAttentionCount > 0 && (
@@ -682,60 +741,142 @@ function FounderOverview({ isFounderOffice = false }: { isFounderOffice?: boolea
               )}
             </div>
             {totalAttentionCount > 0 && (
-              <span className="text-xs text-ink-subtle">Actionable items requiring intervention or review</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { id: "ALL" as const, label: "All", count: totalAttentionCount },
+                  { id: "ISSUES" as const, label: "Issues", count: issueCount },
+                  { id: "APPROVALS" as const, label: "Approvals", count: approvalItems.length },
+                  { id: "REPLIES" as const, label: "Replies", count: replyItems.length },
+                  { id: "FOLLOW_UPS" as const, label: "Follow-ups", count: followUpItems.length },
+                ]
+                  .filter((tab) => tab.id === "ALL" || tab.count > 0)
+                  .map((tab) => {
+                    const active = attentionTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setAttentionTab(tab.id);
+                          setShowAllAttention(false);
+                        }}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors",
+                          active
+                            ? "bg-ink text-white"
+                            : "bg-surface border border-line text-ink-subtle hover:text-ink hover:bg-surface-muted/60"
+                        )}
+                      >
+                        <span>{tab.label}</span>
+                        <span className={cn("tabular-nums", active ? "text-white/80" : "text-ink-faint")}>
+                          {tab.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+              </div>
             )}
           </div>
 
           <div className="divide-y divide-line rounded-xl border border-line bg-surface shadow-sm">
-            {mailbox.isError && (
-              <Link
-                to="/settings/mailbox"
-                className="flex items-center justify-between gap-3 px-5 py-3.5 text-xs transition-colors hover:bg-surface-muted/60"
-              >
-                <span className="flex items-center gap-2.5 font-medium text-warning">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  Mailbox connection health check failed.
-                </span>
-                <span className="text-xs font-medium text-brand">Configure settings →</span>
-              </Link>
+            {collapseDelivery && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowAllDelivery((v) => !v)}
+                  className="flex w-full items-center justify-between gap-3 px-5 py-3 text-left text-xs transition-colors hover:bg-surface-muted/60"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-danger" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-danger/10 px-1.5 py-0.5 text-[10px] font-semibold text-danger">
+                          Delivery
+                        </span>
+                        <p className="font-semibold text-ink truncate">
+                          {deliveryItems.length} campaigns with delivery issues
+                        </p>
+                      </div>
+                      <p className="text-ink-subtle text-[11px] truncate mt-0.5">
+                        {deliveryItems.map((d) => d.title).slice(0, 3).join(" · ")}
+                        {deliveryItems.length > 3 ? ` · +${deliveryItems.length - 3} more` : ""}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="font-medium text-brand shrink-0">
+                    {showAllDelivery ? "Hide" : "Inspect"}
+                  </span>
+                </button>
+                {showAllDelivery && (
+                  <div className="divide-y divide-line/60 border-t border-line bg-surface-muted/30">
+                    {deliveryItems.map((item) => (
+                      <Link
+                        key={item.id}
+                        to={item.link}
+                        className="flex items-center justify-between gap-3 px-7 py-2.5 text-xs transition-colors hover:bg-surface-muted/60"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-medium text-ink truncate">{item.title}</p>
+                          <p className="text-ink-subtle text-[11px] truncate">{item.subtitle}</p>
+                        </div>
+                        <span className="flex items-center gap-1 font-medium text-brand shrink-0">
+                          {item.linkLabel} <ArrowUpRight className="h-3.5 w-3.5" />
+                        </span>
+                      </Link>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
 
-            {mailboxIssues.map((issue) => (
-              <Link
-                key={issue}
-                to="/settings/mailbox"
-                className="flex items-center justify-between gap-3 px-5 py-3.5 text-xs transition-colors hover:bg-surface-muted/60"
-              >
-                <span className="flex items-center gap-2.5 font-medium text-warning">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  {issue}
-                </span>
-                <span className="text-xs font-medium text-brand">Resolve in Settings →</span>
-              </Link>
-            ))}
+            {visibleAttentionItems.map((item) => {
+              const badge =
+                item.type === "MAILBOX_ISSUE"
+                  ? { label: "Mailbox", cls: "bg-amber-100 text-amber-800", icon: <AlertTriangle className="h-4 w-4 shrink-0 text-warning" /> }
+                  : item.type === "DELIVERY_EXCEPTION"
+                  ? { label: "Delivery", cls: "bg-danger/10 text-danger", icon: <AlertTriangle className="h-4 w-4 shrink-0 text-danger" /> }
+                  : item.type === "PENDING_APPROVAL"
+                  ? { label: "Approval", cls: "bg-amber-100 text-amber-800", icon: <Inbox className="h-4 w-4 shrink-0 text-amber-600" /> }
+                  : item.type === "UNANSWERED_REPLY"
+                  ? { label: "Reply", cls: "bg-emerald-100 text-emerald-800", icon: <MessageSquare className="h-4 w-4 shrink-0 text-emerald-600" /> }
+                  : { label: "Follow-up", cls: "bg-brand-soft text-brand", icon: <Clock3 className="h-4 w-4 shrink-0 text-brand" /> };
 
-            {attentionItems.map((item) => (
-              <Link
-                key={item.id}
-                to={item.link}
-                className="flex items-center justify-between gap-3 px-5 py-3.5 text-xs transition-colors hover:bg-surface-muted/60"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  {item.type === "OVERDUE_FOLLOW_UP" && <Clock3 className="h-4 w-4 shrink-0 text-brand" />}
-                  {item.type === "UNANSWERED_REPLY" && <MessageSquare className="h-4 w-4 shrink-0 text-emerald-600" />}
-                  {item.type === "PENDING_APPROVAL" && <Inbox className="h-4 w-4 shrink-0 text-amber-600" />}
-                  {item.type === "MAILBOX_ISSUE" && <AlertTriangle className="h-4 w-4 shrink-0 text-warning" />}
-                  {item.type === "DELIVERY_EXCEPTION" && <AlertTriangle className="h-4 w-4 shrink-0 text-danger" />}
-                  <div className="min-w-0">
-                    <p className="font-semibold text-ink truncate">{item.title}</p>
-                    <p className="text-ink-subtle text-[11px] truncate">{item.subtitle}</p>
+              return (
+                <Link
+                  key={item.id}
+                  to={item.link}
+                  className="flex items-center justify-between gap-3 px-5 py-3 text-xs transition-colors hover:bg-surface-muted/60"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {badge.icon}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold", badge.cls)}>
+                          {badge.label}
+                        </span>
+                        <p className="font-semibold text-ink truncate">{item.title}</p>
+                      </div>
+                      {item.subtitle && (
+                        <p className="text-ink-subtle text-[11px] truncate mt-0.5">{item.subtitle}</p>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <span className="flex items-center gap-1 font-medium text-brand shrink-0">
-                  {item.linkLabel} <ArrowUpRight className="h-3.5 w-3.5" />
-                </span>
-              </Link>
-            ))}
+                  <span className="flex items-center gap-1 font-medium text-brand shrink-0">
+                    {item.linkLabel} <ArrowUpRight className="h-3.5 w-3.5" />
+                  </span>
+                </Link>
+              );
+            })}
+
+            {flatTabItems.length > 5 && (
+              <button
+                type="button"
+                onClick={() => setShowAllAttention((v) => !v)}
+                className="flex w-full items-center justify-center py-2.5 text-xs font-medium text-brand hover:bg-surface-muted/40"
+              >
+                {showAllAttention ? "Show fewer" : `Show ${hiddenAttentionCount} more`}
+              </button>
+            )}
 
             {totalAttentionCount === 0 && (
               <div className="flex items-center gap-2 px-5 py-6 text-xs text-success">

@@ -78,21 +78,24 @@ export const useOverview = (p: OverviewFilterQuery = { dateRange: "30d" }) =>
   useQuery({
     queryKey: keys.overviewFiltered(p as Record<string, unknown>),
     queryFn: () => api.get<OverviewDto>(`/api/overview${qs(p)}`),
-    refetchInterval: 30_000,
+    staleTime: 20_000,
+    refetchInterval: 60_000,
   });
 
 export const useWorkspaceQueue = () =>
   useQuery({
     queryKey: keys.workQueue,
     queryFn: () => api.get<WorkspaceQueueDto>("/api/overview/work-queue"),
-    refetchInterval: 30_000,
+    staleTime: 20_000,
+    refetchInterval: 60_000,
   });
 
 export const useFounderOfficeQueue = (p: FounderOfficeQueueFilterQuery = { days: "7" }) =>
   useQuery({
     queryKey: keys.founderOfficeQueue(p as Record<string, unknown>),
     queryFn: () => api.get<FounderOfficeQueueDto>(`/api/overview/founder-office-queue${qs(p)}`),
-    refetchInterval: 30_000,
+    staleTime: 20_000,
+    refetchInterval: 60_000,
   });
 
 export const useContacts = (p: { page: number; search: string; listId?: string; filter?: string }) =>
@@ -100,6 +103,7 @@ export const useContacts = (p: { page: number; search: string; listId?: string; 
     queryKey: keys.contacts(p),
     queryFn: () => api.get<ContactDto[]>(`/api/contacts${qs({ page: p.page, pageSize: 25, search: p.search, listId: p.listId, filter: p.filter })}`),
     placeholderData: keepPreviousData,
+    staleTime: 15_000,
   });
 
 export const useContactVerificationSummary = (listId?: string) =>
@@ -121,7 +125,8 @@ export const useWriterContext = (enabled = true) =>
 
 export const useImports = () => useQuery({ queryKey: keys.imports, queryFn: () => api.get<ImportBatchDto[]>("/api/contacts/imports") });
 
-export const useLists = () => useQuery({ queryKey: keys.lists, queryFn: () => api.get<ContactListDto[]>("/api/lists") });
+export const useLists = () =>
+  useQuery({ queryKey: keys.lists, queryFn: () => api.get<ContactListDto[]>("/api/lists"), staleTime: 30_000 });
 
 export const useTemplates = (opts?: string | { search?: string; scope?: string; category?: string; campaignId?: string }) => {
   const p = typeof opts === "string" ? { search: opts } : (opts ?? {});
@@ -155,14 +160,16 @@ export const useCampaigns = (p: { status?: CampaignStatus; search?: string }) =>
     queryKey: keys.campaigns(p),
     queryFn: () => api.get<CampaignSummaryDto[]>(`/api/campaigns${qs(p)}`),
     placeholderData: keepPreviousData,
-    refetchInterval: (q) => (q.state.data?.data.some((c) => c.status === "SENDING") ? 5000 : false),
+    staleTime: 15_000,
+    refetchInterval: (q) => (q.state.data?.data.some((c) => c.status === "SENDING") ? 10_000 : false),
   });
 
 export const useCampaign = (id: string) =>
   useQuery({
     queryKey: keys.campaign(id),
     queryFn: () => api.get<CampaignDetail>(`/api/campaigns/${id}`),
-    refetchInterval: (q) => (q.state.data?.data.status === "SENDING" ? 4000 : false),
+    staleTime: 10_000,
+    refetchInterval: (q) => (q.state.data?.data.status === "SENDING" ? 10_000 : false),
   });
 
 export const useCampaignAnalytics = (id: string) =>
@@ -170,6 +177,7 @@ export const useCampaignAnalytics = (id: string) =>
     queryKey: ["campaigns", id, "analytics"],
     queryFn: () => api.get<CampaignAnalyticsSummaryDto>(`/api/analytics/campaigns/${id}`),
     enabled: Boolean(id),
+    staleTime: 30_000,
   });
 
 export const useReview = (id: string, enabled: boolean) =>
@@ -193,7 +201,8 @@ export const useSends = (
         })}`
       ),
     placeholderData: keepPreviousData,
-    refetchInterval: live ? 4000 : false,
+    staleTime: 10_000,
+    refetchInterval: live ? 10_000 : false,
   });
 
 export const useCampaignRecipients = (
@@ -214,7 +223,8 @@ export const useCampaignRecipients = (
         })}`
       ),
     placeholderData: keepPreviousData,
-    refetchInterval: live ? 4000 : false,
+    staleTime: 10_000,
+    refetchInterval: live ? 10_000 : false,
   });
 
 export const useCampaignConversationCounts = (id: string) =>
@@ -235,23 +245,27 @@ export const useSuppressions = (p: { page: number; search: string; reason?: stri
     queryKey: keys.suppressions(p),
     queryFn: () => api.get<SuppressionDto[]>(`/api/suppressions${qs({ page: p.page, pageSize: 25, search: p.search, reason: p.reason })}`),
     placeholderData: keepPreviousData,
+    staleTime: 15_000,
   });
 
 export const useEnrichment = (contactId: string | null) =>
   useQuery({ queryKey: keys.enrichment(contactId ?? ""), queryFn: () => api.get<EnrichmentDto[]>(`/api/enrichment/contact/${contactId}`), enabled: Boolean(contactId) });
 
-export const useMailbox = () => useQuery({ queryKey: keys.mailbox, queryFn: () => api.get<MailboxStatusDto>("/api/mailbox") });
+export const useMailbox = () =>
+  useQuery({ queryKey: keys.mailbox, queryFn: () => api.get<MailboxStatusDto>("/api/mailbox"), staleTime: 30_000 });
 
-export const useTeam = (enabled = true) => useQuery({ queryKey: keys.team, queryFn: () => api.get<TeamMemberDto[]>("/api/users"), enabled });
+export const useTeam = (enabled = true) =>
+  useQuery({ queryKey: keys.team, queryFn: () => api.get<TeamMemberDto[]>("/api/users"), enabled, staleTime: 30_000 });
 
 export const useActivity = (page: number, enabled = true) =>
-  useQuery({ queryKey: keys.activity(page), queryFn: () => api.get<ActivityDto[]>(`/api/activity${qs({ page, pageSize: 30 })}`), enabled, placeholderData: keepPreviousData });
+  useQuery({ queryKey: keys.activity(page), queryFn: () => api.get<ActivityDto[]>(`/api/activity${qs({ page, pageSize: 30 })}`), enabled, placeholderData: keepPreviousData, staleTime: 15_000 });
 
 export const useNotifications = () =>
   useQuery({
     queryKey: keys.notifications,
     queryFn: () => api.get<NotificationItemDto[]>("/api/notifications"),
-    refetchInterval: 15_000,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
   });
 
 /** Invalidate everything a campaign change can affect */

@@ -20,6 +20,7 @@ import {
 } from "./sequence-service.js";
 import type { IncomingMessage } from "./inbox-classifier.js";
 import * as mailer from "./mailer.js";
+import * as senderIdentity from "./sender-identity.js";
 
 describe("Production Readiness Audit - Follow-Up Sequence & Background Processing", () => {
   beforeEach(() => {
@@ -606,6 +607,31 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
 
       const mockSend = vi.fn().mockResolvedValue({});
       vi.spyOn(mailer, "getTransport").mockReturnValue({ send: mockSend } as any);
+      vi.spyOn(senderIdentity, "revalidateSendAuthority").mockResolvedValue({
+        ok: true,
+        mailbox: {
+          accountId: "mb-1",
+          userId: "user-1",
+          email: "founders@focusrealm.org",
+          password: "secret",
+          fromName: "FocusRealm Founder's Office",
+          smtpHost: "mail.spacemail.com",
+          smtpPort: 465,
+          smtpSecure: true,
+          imapHost: "mail.spacemail.com",
+          imapPort: 993,
+        },
+        snapshot: {
+          sentByUserId: "user-1",
+          mailboxId: "mb-1",
+          fromNameSnapshot: "FocusRealm Founder's Office",
+          fromEmailSnapshot: "founders@focusrealm.org",
+          replyToSnapshot: "founders@focusrealm.org",
+          outreachIdentityId: null,
+          identityVersion: null,
+          identityApprovedById: null,
+        },
+      });
       vi.spyOn(prisma.send, "findUnique").mockResolvedValue(null);
       vi.spyOn(prisma.send, "update").mockResolvedValue({} as any);
       vi.spyOn(prisma.send, "count").mockResolvedValue(1);

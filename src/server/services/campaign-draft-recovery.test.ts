@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import prisma from "../db.js";
 import { returnCampaignToDraft, saveRemainingAsDraft } from "./campaign-service.js";
+import * as senderIdentity from "./sender-identity.js";
 
 const mockReq = {
   user: {
@@ -88,6 +89,15 @@ describe("Campaign Draft Recovery (Return to Draft & Save Remaining as Draft)", 
     } as any);
 
     vi.spyOn(prisma.send, "findMany").mockResolvedValue([{ email: "sent@h.com" }] as any);
+    vi.spyOn(senderIdentity, "resolveAndValidateCampaignSender").mockResolvedValue({
+      mailboxId: "mb-1",
+      outreachIdentityId: "id-1",
+      fromName: "Frank",
+      fromEmail: "frank@focusrealm.org",
+      replyTo: "frank@focusrealm.org",
+      replyToApprovedById: null,
+      replyToApprovedAt: null,
+    });
 
     const createListSpy = vi.fn().mockResolvedValue({ id: "list-rem" });
     const createMembersSpy = vi.fn().mockResolvedValue({ count: 2 });

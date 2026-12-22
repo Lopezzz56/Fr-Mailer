@@ -11,6 +11,7 @@ import {
   getMailboxCredentialsByEmail,
   getPersonalMailboxCredentials,
 } from "./personal-mailbox.js";
+import { revalidateSendAuthority } from "./sender-identity.js";
 import { storedAttachments } from "./template-storage.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
@@ -232,12 +233,11 @@ export async function onStepSent(
   } else if (campaign.fromEmail) {
     mailbox = await getMailboxCredentialsByEmail(campaign.fromEmail);
   }
-  if (!mailbox && campaign.createdById) {
-    mailbox = await getPersonalMailboxCredentials(campaign.createdById);
-  }
   const previousDomain = send.messageId.match(/@([^>]+)>/)?.[1];
   const domain = mailbox?.email
     ? messageIdDomain(mailbox.email)
+    : campaign.fromEmail
+    ? messageIdDomain(campaign.fromEmail)
     : previousDomain || messageIdDomain();
   const nextSendId = crypto.randomUUID();
   const content = withFooter(rendered.html, rendered.text, unsubscribeUrl(nextSendId), campaign.fromName);
@@ -268,6 +268,7 @@ export async function onStepSent(
       campaignId: send.campaignId,
       mailboxId: mailbox?.accountId ?? campaign.mailboxId ?? null,
       sentByUserId: campaign.createdById ?? null,
+      outreachIdentityId: campaign.outreachIdentityId ?? null,
       contactId: send.contactId,
       email: send.email,
       subject: rendered.subject,
@@ -378,6 +379,21 @@ export async function approveFollowUpSend(
   if (send.status !== "PENDING") {
     throw AppError.conflict("INVALID_STATUS", "This message is not pending.");
   }
+  if (send.campaign && ["PAUSED", "CANCELLED", "COMPLETED"].includes(send.campaign.status)) {
+    throw AppError.conflict(
+      "CAMPAIGN_PAUSED",
+      send.campaign.pausedReason || `Cannot approve follow-ups while campaign is ${send.campaign.status.toLowerCase()}.`
+    );
+  }
+  if (send.campaign?.fromEmail) {
+    const authority = await revalidateSendAuthority({
+      campaign: send.campaign,
+      initiatedByUserId: send.sentByUserId ?? send.campaign.createdById,
+    });
+    if (!authority.ok) {
+      throw AppError.conflict("SENDER_NOT_AUTHORISED", authority.reason);
+    }
+  }
 
   // Safety check: has recipient replied or bounced?
   const recipientState = await prisma.campaignRecipientState.findUnique({
@@ -408,6 +424,34 @@ export async function approveFollowUpSend(
 export async function approveAllPendingFollowUps(
   campaignId: string
 ): Promise<number> {
+  const campaign = await prisma.campaign.findUnique({
+    where: { id: campaignId },
+    select: {
+      id: true,
+      status: true,
+      pausedReason: true,
+      createdById: true,
+      mailboxId: true,
+      outreachIdentityId: true,
+      fromName: true,
+      fromEmail: true,
+      replyTo: true,
+      replyToApprovedById: true,
+    },
+  });
+  if (campaign && ["PAUSED", "CANCELLED", "COMPLETED"].includes(campaign.status)) {
+    throw AppError.conflict(
+      "CAMPAIGN_PAUSED",
+      campaign.pausedReason || `Cannot approve follow-ups while campaign is ${campaign.status.toLowerCase()}.`
+    );
+  }
+  if (campaign) {
+    const authority = await revalidateSendAuthority({ campaign });
+    if (!authority.ok) {
+      throw AppError.conflict("SENDER_NOT_AUTHORISED", authority.reason);
+    }
+  }
+
   // Find all sends awaiting approval where recipient has NOT replied/bounced/suppressed
   const pendingSends = await prisma.send.findMany({
     where: {

@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { useMutation } from "@tanstack/react-query";
 import { Calendar, ChevronDown, ChevronRight, FlaskConical, Inbox, Pause, Pencil, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Undo2, Users } from "lucide-react";
 import { api, errorMessage } from "../../lib/api";
-import { useCampaign, useInvalidate, useMailbox, useReview, type CampaignDetail } from "../../lib/queries";
+import { useCampaign, useInvalidate, useMailbox, useReview, useTeam, type CampaignDetail } from "../../lib/queries";
 import { useTitle } from "../../lib/hooks";
 import { useAuth } from "../../lib/auth";
 import { formatDateTime, num, plural, timeAgo } from "../../lib/format";
@@ -12,7 +12,7 @@ import { DescriptionList, Panel, Stat } from "../../components/ui/Card";
 import { Button, ButtonLink } from "../../components/ui/Button";
 import { Badge, CampaignStatusBadge, CAMPAIGN_STATUS } from "../../components/ui/Badge";
 import { Callout, ErrorState } from "../../components/ui/Feedback";
-import { Checkbox, TextAreaField, TextField } from "../../components/ui/Field";
+import { Checkbox, SelectField, TextAreaField, TextField } from "../../components/ui/Field";
 import { ConfirmDialog, Dialog } from "../../components/ui/Overlay";
 import { PageLoader } from "../../components/ui/Spinner";
 import { useToast } from "../../components/ui/Toast";
@@ -28,7 +28,98 @@ import { AdvancedSendingConfig, buildDefaultScheduleConfig } from "../../compone
 import { EmailSchema, type CampaignReviewDto } from "@shared/types";
 import type { CampaignScheduleConfig } from "@shared/scheduling";
 
-type DialogKey = null | "test" | "submit" | "approve" | "return" | "start" | "schedule" | "cancel" | "delete";
+type DialogKey = null | "test" | "submit" | "approve" | "return" | "start" | "schedule" | "reassign" | "cancel" | "delete";
+
+function ReassignCampaignDialog({
+  campaign,
+  onClose,
+  onDone,
+}: {
+  campaign: CampaignDetail;
+  onClose: () => void;
+  onDone: () => Promise<unknown>;
+}) {
+  const toast = useToast();
+  const team = useTeam();
+  const mailbox = useMailbox();
+  const [ownerUserId, setOwnerUserId] = useState(campaign.createdById ?? "");
+  const [mailboxId, setMailboxId] = useState("");
+  const [fromName, setFromName] = useState(campaign.fromName);
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const activeUsers = (team.data?.data ?? []).filter((u) => u.status === "ACTIVE");
+  const mailboxes = mailbox.data?.data.allMailboxes ?? [];
+
+  const save = useMutation({
+    mutationFn: () =>
+      api.post(`/api/campaigns/${campaign.id}/reassign`, {
+        ownerUserId: ownerUserId || undefined,
+        mailboxId: mailboxId || undefined,
+        fromName: fromName.trim() || undefined,
+        reason: reason.trim() || undefined,
+      }),
+    onSuccess: async () => {
+      await onDone();
+      toast.success("Campaign reassigned", "Ownership and sender identity updated.");
+      onClose();
+    },
+    onError: (err) => setError(errorMessage(err)),
+  });
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title="Reassign campaign"
+      description="Change campaign ownership or authorised sending mailbox. Sender identity is validated and recorded in the audit log."
+      footer={
+        <>
+          <Button onClick={onClose}>Cancel</Button>
+          <Button variant="primary" loading={save.isPending} onClick={() => save.mutate()}>
+            Save reassignment
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {error && <Callout tone="danger">{error}</Callout>}
+        <SelectField
+          label="Campaign Owner"
+          value={ownerUserId}
+          onChange={(e) => {
+            const nextId = e.target.value;
+            setOwnerUserId(nextId);
+            const matched = activeUsers.find((u) => u.id === nextId);
+            if (matched) setFromName(matched.name);
+          }}
+          options={activeUsers.map((u) => ({ value: u.id, label: `${u.name} (${u.email})` }))}
+        />
+        <SelectField
+          label="Authorised Sending Mailbox (optional change)"
+          value={mailboxId}
+          onChange={(e) => setMailboxId(e.target.value)}
+          options={[
+            { value: "", label: `Keep current mailbox (${campaign.fromEmail ?? "none"})` },
+            ...mailboxes.map((m) => ({ value: m.id, label: m.email })),
+          ]}
+        />
+        <TextField
+          label="Sender Display Name"
+          value={fromName}
+          onChange={(e) => setFromName(e.target.value)}
+          placeholder="Must match owner or approved outreach identity"
+        />
+        <TextField
+          label="Audit Reason"
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="e.g. Reassigning to authorised mailbox"
+        />
+      </div>
+    </Dialog>
+  );
+}
 
 function TestSendDialog({ campaign, onClose }: { campaign: CampaignDetail; onClose: () => void }) {
   const { user } = useAuth();
@@ -442,6 +533,11 @@ export function CampaignDetailPage() {
       case "PENDING_APPROVAL":
         return can("campaigns.approve") ? (
           <>
+            {isFounderOrOffice && (
+              <ButtonLink to={`/campaigns/${id}/edit`} icon={<Pencil className="h-4 w-4" />}>
+                Edit
+              </ButtonLink>
+            )}
             {can("campaigns.send_test") && <Button icon={<FlaskConical className="h-4 w-4" />} onClick={() => setDialog("test")}>Send test</Button>}
             <Button icon={<Undo2 className="h-4 w-4" />} onClick={() => setDialog("return")}>Send back</Button>
             <Button variant="primary" icon={<ShieldCheck className="h-4 w-4" />} disabled={!r || review.isFetching} onClick={() => setDialog("approve")}>Approve</Button>
@@ -536,6 +632,11 @@ export function CampaignDetailPage() {
                   label: "Edit Remaining Schedule",
                   onSelect: () => setDialog("schedule"),
                   hidden: !can("campaigns.control") || !["APPROVED", "SENDING", "PAUSED"].includes(c.status),
+                },
+                {
+                  label: "Reassign owner / mailbox",
+                  onSelect: () => setDialog("reassign"),
+                  hidden: user?.role !== "FOUNDER",
                 },
                 {
                   label: "Return to draft to edit",
@@ -798,6 +899,13 @@ export function CampaignDetailPage() {
           campaign={c}
           open={collaboratorsOpen}
           onClose={() => setCollaboratorsOpen(false)}
+        />
+      )}
+      {dialog === "reassign" && (
+        <ReassignCampaignDialog
+          campaign={c}
+          onClose={() => setDialog(null)}
+          onDone={refresh}
         />
       )}
     </>

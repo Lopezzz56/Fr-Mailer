@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Copy, Inbox, Mail, UserPlus, Plus, Trash2, Edit2 } from "lucide-react";
 import { api, errorMessage } from "../../lib/api";
 import { useActivity, useInvalidate, useMailbox, useTeam } from "../../lib/queries";
@@ -409,6 +409,52 @@ function MailboxTab() {
   const isFounder = user?.role === "FOUNDER";
   const canManageSettings = can("settings.manage");
 
+  const [identityMailboxId, setIdentityMailboxId] = useState("");
+  const [identityFromName, setIdentityFromName] = useState("");
+
+  const identitiesQuery = useQuery({
+    queryKey: ["mailbox-identities"],
+    queryFn: () =>
+      api.get<{
+        identities: {
+          id: string;
+          mailboxId: string;
+          userId: string | null;
+          identityType: "PERSONAL" | "SHARED_EMPLOYEE" | "OFFICIAL_ROLE";
+          fromName: string;
+          status: "PENDING" | "APPROVED" | "REVOKED";
+          version: number;
+          mailbox: { id: string; email: string; fromName: string; isActive: boolean };
+          user: { id: string; name: string; email: string; role: string; status: string } | null;
+        }[];
+      }>("/api/mailbox/identities"),
+    enabled: !isEmployee,
+  });
+
+  const approveIdentity = useMutation({
+    mutationFn: () =>
+      api.post("/api/mailbox/identities", {
+        mailboxId: identityMailboxId,
+        identityType: "OFFICIAL_ROLE",
+        fromName: identityFromName.trim(),
+      }),
+    onSuccess: () => {
+      toast.success("Outreach identity approved", "The official role identity is now available for authorised senders.");
+      setIdentityFromName("");
+      identitiesQuery.refetch();
+    },
+    onError: (err) => toast.error("Could not approve identity", errorMessage(err)),
+  });
+
+  const revokeIdentity = useMutation({
+    mutationFn: (id: string) => api.post(`/api/mailbox/identities/${id}/revoke`),
+    onSuccess: () => {
+      toast.success("Identity revoked", "This outreach identity can no longer be used to send.");
+      identitiesQuery.refetch();
+    },
+    onError: (err) => toast.error("Could not revoke identity", errorMessage(err)),
+  });
+
   const testConnection = useMutation({
     mutationFn: (mailboxId?: string) => api.post("/api/mailbox/test-smtp", { mailboxId }),
     onSuccess: () => {
@@ -483,6 +529,7 @@ function MailboxTab() {
     <div className="space-y-6">
       {/* Founder / Founder's Office: All Workspace Mailboxes */}
       {!isEmployee ? (
+        <>
         <Panel
           title="Workspace Mailboxes"
           description="Shared SpaceMail mailboxes available across FocusRealm. Multiple team members can be authorized to send from a single mailbox with their own display name."
@@ -705,6 +752,160 @@ function MailboxTab() {
             </div>
           )}
         </Panel>
+
+        <Panel
+          title="Approved Outreach Identities"
+          description="Controls which display names and sender identities can be used with each mailbox. Revoking an identity immediately blocks queued and future sends using it without altering historical send logs."
+        >
+          <div className="space-y-4">
+            <div className="rounded-lg border border-line bg-surface-muted/40 px-3.5 py-2.5 text-xs text-ink-subtle space-y-1">
+              <p className="font-medium text-ink">How outreach identities work</p>
+              <ul className="grid gap-1 sm:grid-cols-3 text-[11px] leading-relaxed">
+                <li>
+                  <span className="font-medium text-ink">Personal:</span> Auto-created when an owner sends from their own mailbox.
+                </li>
+                <li>
+                  <span className="font-medium text-ink">Shared Employee:</span> Auto-created when an authorised member sends with their own name via a shared mailbox.
+                </li>
+                <li>
+                  <span className="font-medium text-ink">Official Role:</span> Org-wide name (e.g. Founder Office) requiring explicit approval below.
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2 sm:items-end border-b border-line pb-4">
+              <div className="flex-1 min-w-0">
+                <SelectField
+                  label="Mailbox"
+                  value={identityMailboxId}
+                  onChange={(e) => setIdentityMailboxId(e.target.value)}
+                  options={[
+                    { value: "", label: "Select mailbox for official identity..." },
+                    ...(m.allMailboxes ?? []).map((acc) => ({ value: acc.id, label: acc.email })),
+                  ]}
+                />
+              </div>
+              <div className="flex-1 min-w-0">
+                <TextField
+                  label="Official Role Display Name"
+                  value={identityFromName}
+                  onChange={(e) => setIdentityFromName(e.target.value)}
+                  placeholder="e.g. FocusRealm Founder Office"
+                />
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!identityMailboxId || !identityFromName.trim()}
+                loading={approveIdentity.isPending}
+                onClick={() => approveIdentity.mutate()}
+              >
+                Approve Official Identity
+              </Button>
+            </div>
+
+            {identitiesQuery.isPending ? (
+              <p className="text-xs text-ink-subtle">Loading outreach identities...</p>
+            ) : !identitiesQuery.data?.data.identities.length ? (
+              <p className="text-xs text-ink-subtle">
+                No explicit outreach identities recorded yet. Personal and Shared Employee identities are created automatically when authorised team members send, while Official Role identities must be approved above.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-line text-left text-ink-subtle">
+                        <th className="pb-2 font-medium">From Name</th>
+                        <th className="pb-2 font-medium">Mailbox</th>
+                        <th className="pb-2 font-medium">Type</th>
+                        <th className="pb-2 font-medium">Allowed Sender</th>
+                        <th className="pb-2 font-medium">Status</th>
+                        <th className="pb-2 font-medium text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line/60">
+                      {identitiesQuery.data.data.identities.map((idItem) => {
+                        const typeLabel =
+                          idItem.identityType === "OFFICIAL_ROLE"
+                            ? "Official Role"
+                            : idItem.identityType === "SHARED_EMPLOYEE"
+                            ? "Shared Employee"
+                            : "Personal";
+                        const statusLabel =
+                          idItem.status === "APPROVED"
+                            ? "Approved"
+                            : idItem.status === "REVOKED"
+                            ? "Revoked"
+                            : "Pending";
+                        return (
+                          <tr key={idItem.id}>
+                            <td className="py-2 font-medium text-ink">{idItem.fromName}</td>
+                            <td className="py-2 font-mono text-ink-subtle">
+                              <span className="inline-flex items-center gap-1.5">
+                                {idItem.mailbox.email}
+                                {!idItem.mailbox.isActive && (
+                                  <Badge tone="danger">Mailbox inactive</Badge>
+                                )}
+                              </span>
+                            </td>
+                            <td className="py-2">
+                              <Badge tone={idItem.identityType === "OFFICIAL_ROLE" ? "gold" : "neutral"}>
+                                {typeLabel}
+                              </Badge>
+                            </td>
+                            <td className="py-2 text-ink-subtle">
+                              {idItem.user
+                                ? `${idItem.user.name} (${idItem.user.status === "ACTIVE" ? "Active" : idItem.user.status})`
+                                : "Any authorised mailbox member"}
+                            </td>
+                            <td className="py-2">
+                              <Badge
+                                tone={
+                                  idItem.status === "APPROVED"
+                                    ? "success"
+                                    : idItem.status === "REVOKED"
+                                    ? "danger"
+                                    : "warning"
+                                }
+                              >
+                                {statusLabel} · v{idItem.version}
+                              </Badge>
+                            </td>
+                            <td className="py-2 text-right">
+                              {idItem.status === "APPROVED" ? (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 px-2 text-xs text-danger hover:bg-danger/10"
+                                  loading={revokeIdentity.isPending}
+                                  title="Revoking immediately blocks queued and future sends using this identity"
+                                  onClick={() => revokeIdentity.mutate(idItem.id)}
+                                >
+                                  Revoke
+                                </Button>
+                              ) : (
+                                <span className="text-[11px] text-ink-faint">
+                                  {idItem.status === "REVOKED" ? "Blocked" : "Awaiting approval"}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="text-[11px] text-ink-faint">
+                  Status guide: <span className="font-medium text-ink-subtle">Approved</span> = active for sending ·{" "}
+                  <span className="font-medium text-ink-subtle">Pending</span> = awaiting Founder approval ·{" "}
+                  <span className="font-medium text-ink-subtle">Revoked</span> = blocked for queued and future sends.
+                </p>
+              </div>
+            )}
+          </div>
+        </Panel>
+        </>
       ) : (
         /* Employee View: Assigned Mailboxes */
         <Panel

@@ -17,6 +17,54 @@ import {
   type ActiveCampaignOutreachDto,
 } from "../../shared/types.js";
 
+const SEVERITY_RANK: Record<AttentionItemDto["severity"], number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
+
+const TYPE_RANK: Record<AttentionItemDto["type"], number> = {
+  MAILBOX_ISSUE: 0,
+  DELIVERY_EXCEPTION: 1,
+  PENDING_APPROVAL: 2,
+  UNANSWERED_REPLY: 3,
+  MEETING_COORDINATION: 4,
+  OVERDUE_ACTION: 5,
+  OVERDUE_FOLLOW_UP: 6,
+};
+
+function parseAttentionTimestamp(value?: string): number | null {
+  if (!value) return null;
+  const ts = Date.parse(value);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+/**
+ * Deterministically sort Needs Attention items by severity (high -> medium -> low),
+ * then actionable category priority, then timestamp (most overdue first for follow-ups,
+ * newest first for replies/approvals/delivery issues; valid dates before missing/invalid),
+ * and finally by id for stable ordering.
+ */
+export function sortAttentionItems(items: AttentionItemDto[]): AttentionItemDto[] {
+  return [...items].sort((a, b) => {
+    const sevDiff = (SEVERITY_RANK[a.severity] ?? 99) - (SEVERITY_RANK[b.severity] ?? 99);
+    if (sevDiff !== 0) return sevDiff;
+
+    const typeDiff = (TYPE_RANK[a.type] ?? 99) - (TYPE_RANK[b.type] ?? 99);
+    if (typeDiff !== 0) return typeDiff;
+
+    const tsA = parseAttentionTimestamp(a.createdAt);
+    const tsB = parseAttentionTimestamp(b.createdAt);
+    if (tsA !== null && tsB === null) return -1;
+    if (tsA === null && tsB !== null) return 1;
+    if (tsA !== null && tsB !== null && tsA !== tsB) {
+      return a.type === "OVERDUE_FOLLOW_UP" ? tsA - tsB : tsB - tsA;
+    }
+
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export async function getOverviewData(filters: OverviewFilterQuery = { dateRange: "30d" }): Promise<OverviewDto> {
   const now = new Date();
   const dateRange = filters.dateRange ?? "30d";
@@ -842,7 +890,7 @@ export async function getOverviewData(filters: OverviewFilterQuery = { dateRange
     outreachByType,
     teamOutreach,
     activityTrend,
-    actionableAttention,
+    actionableAttention: sortAttentionItems(actionableAttention),
     activeCampaigns: activeWithOutcomes,
     availableFilters: {
       owners: availableOwners,

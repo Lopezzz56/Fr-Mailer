@@ -9,6 +9,7 @@ import { approveCampaign, cancelCampaign, pauseCampaign, requestApproval, resolv
 import { acquireLease, recoverInterruptedSends, releaseLease, sendOne, SendWorker } from "./send-worker.js";
 import { unsubscribeToken } from "./unsubscribe.js";
 import { hashPassword } from "./auth-service.js";
+import { encryptMailboxPassword } from "./personal-mailbox.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -34,7 +35,7 @@ const fakeReq = (user: { id: string; name: string; role: "FOUNDER" | "EMPLOYEE" 
 
 async function resetDb() {
   await prisma.$executeRawUnsafe(
-    `TRUNCATE send_events, sends, campaigns, campaign_members, import_batches, contact_lists, enrichments, contacts, templates, suppression_entries, audit_logs, sessions, auth_tokens, users, settings CASCADE`
+    `TRUNCATE send_events, sends, campaigns, campaign_members, import_batches, contact_lists, enrichments, contacts, templates, suppression_entries, audit_logs, sessions, auth_tokens, mailbox_access, outreach_identities, mailbox_accounts, users, settings CASCADE`
   );
 }
 
@@ -56,8 +57,23 @@ async function seed() {
   const template = await prisma.template.create({
     data: { name: "Intro", subject: "Hi {{firstName}}, a note for {{company}}", bodyHtml: "<p>Hello {{firstName|there}} at {{company}}</p>" },
   });
+  const mailbox = await prisma.mailboxAccount.create({
+    data: {
+      email: "mailer@focusrealm.test",
+      fromName: "FocusRealm",
+      encryptedPassword: encryptMailboxPassword("test-pass"),
+      isActive: true,
+      lastVerifiedAt: new Date(),
+    },
+  });
+  await prisma.mailboxAccess.createMany({
+    data: [
+      { mailboxId: mailbox.id, userId: founder.id, senderName: founder.name, status: "APPROVED", approvedById: founder.id, approvedAt: new Date() },
+      { mailboxId: mailbox.id, userId: employee.id, senderName: employee.name, status: "APPROVED", approvedById: founder.id, approvedAt: new Date() },
+    ],
+  });
   const campaign = await prisma.campaign.create({
-    data: { name: "Launch", templateId: template.id, contactListId: list.id, fromName: "FocusRealm", sendRatePerMinute: 120, createdById: employee.id },
+    data: { name: "Launch", templateId: template.id, contactListId: list.id, fromName: "FocusRealm", fromEmail: mailbox.email, mailboxId: mailbox.id, sendRatePerMinute: 120, createdById: employee.id },
   });
   return {
     founderReq: fakeReq({ id: founder.id, name: founder.name, role: "FOUNDER" }),
@@ -266,7 +282,7 @@ describe("serverless bursts", () => {
     const f = await seed();
     await approveAndStart(f);
     const result = await new SendWorker().runFor(20_000);
-    expect(result).toEqual({ handled: 3, stoppedBecause: "idle" });
+    expect(result).toMatchObject({ handled: 3, totalSent: 3, stoppedBecause: "idle" });
     expect(transport.sent).toHaveLength(3);
     expect((await prisma.campaign.findUniqueOrThrow({ where: { id: f.campaign.id } })).status).toBe("COMPLETED");
   });

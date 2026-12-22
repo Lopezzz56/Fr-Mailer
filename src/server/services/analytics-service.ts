@@ -30,7 +30,18 @@ export async function getCampaignAnalytics(campaignId: string): Promise<Campaign
   const [sends, conversations, recipientStates, inboundMessagesCount] = await Promise.all([
     prisma.send.findMany({
       where: { campaignId },
-      include: {
+      select: {
+        id: true,
+        email: true,
+        status: true,
+        attempts: true,
+        stepIndex: true,
+        sentAt: true,
+        bouncedAt: true,
+        repliedAt: true,
+        unsubscribedAt: true,
+        templateId: true,
+        templateVersion: true,
         contact: {
           select: {
             id: true,

@@ -580,6 +580,8 @@ export const CampaignInputSchema = z.object({
     .nullable()
     .or(z.literal("").transform(() => null)),
   mailboxId: IdSchema.optional().nullable(),
+  outreachIdentityId: IdSchema.optional().nullable(),
+  approveReplyTo: z.boolean().optional(),
   replyTo: z
     .string()
     .trim()
@@ -767,6 +769,7 @@ export interface CampaignDetailDto extends CampaignSummaryDto {
   description: string | null;
   fromName: string;
   fromEmail: string | null;
+  outreachIdentityId?: string | null;
   replyTo: string | null;
   sendRatePerMinute: number;
   approvalRequestedBy: UserRef | null;
