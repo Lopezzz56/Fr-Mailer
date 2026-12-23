@@ -973,5 +973,24 @@ describe("Multi-Mailbox Worker, Per-Mailbox Budgets & Vercel Wake-up Architectur
         expect(store.sentMessages.map((m) => m.to)).toEqual(["manual@hotel.com"]);
       });
     });
+
+    it("9. worker skips sending WITHOUT auto-pausing SENDING campaigns when ALLOW_LIVE_SENDING is false on this instance", async () => {
+      const store = setupInMemoryStore(Date.now());
+      store.addMailbox("mb-a", "a@focusrealm.org", "Mailbox A");
+      store.addCampaign("camp-live", "mb-a", { status: "SENDING", sendRatePerMinute: 10 });
+      store.addPendingSend("s-live-1", "camp-live", "target@hotel.com");
+
+      vi.spyOn(config, "liveSendingBlocker").mockReturnValue(
+        "Live sending is switched off on this server (ALLOW_LIVE_SENDING)."
+      );
+
+      const worker = new SendWorker();
+      const outcome = await worker.tick();
+
+      expect(outcome).toBe("idle");
+      expect(store.sentMessages).toHaveLength(0);
+      const camp = store.campaigns.find((c) => c.id === "camp-live");
+      expect(camp?.status).toBe("SENDING");
+    });
   });
 });

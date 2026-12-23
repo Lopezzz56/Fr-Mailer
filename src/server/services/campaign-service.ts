@@ -1009,14 +1009,44 @@ export async function rescheduleRemainingCampaign(req: Request, id: string, sche
 }
 
 export async function pauseCampaign(req: Request | null, id: string, reason?: string) {
+  const automatic = req === null;
+  const reasonCode = reason
+    ? reason.includes("ALLOW_LIVE_SENDING")
+      ? "LIVE_SENDING_DISABLED"
+      : reason.toLowerCase().includes("sender")
+      ? "SENDER_IDENTITY_BLOCKED"
+      : reason.toLowerCase().includes("mailbox")
+      ? "MAILBOX_ACCESS_BLOCKED"
+      : "SYSTEM_PAUSE"
+    : "MANUAL_PAUSE";
+  console.info(
+    "[campaign] pause",
+    JSON.stringify({
+      campaignId: id,
+      liveSendingEnabled: !liveSendingBlocker(),
+      env: process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "unknown",
+      pauseSource: automatic ? "worker" : "api",
+      reasonCode,
+      automatic,
+    })
+  );
   await prisma.$transaction(async (tx) => {
     await transition(tx, id, ["SENDING"], { status: "PAUSED", pausedReason: reason ?? null }, "Only a campaign that is sending can be paused.");
-    await audit(req, { action: reason ? "campaign.auto_pause" : "campaign.pause", entityType: "Campaign", entityId: id, metadata: reason ? { reason } : {} }, tx);
+    await audit(req, { action: reason ? "campaign.auto_pause" : "campaign.pause", entityType: "Campaign", entityId: id, metadata: reason ? { reason, reasonCode, automatic } : { reasonCode, automatic } }, tx);
   });
 }
 
 export async function resumeCampaign(req: Request, id: string) {
   const blocker = liveSendingBlocker();
+  console.info(
+    "[campaign] resume attempt",
+    JSON.stringify({
+      campaignId: id,
+      liveSendingEnabled: !blocker,
+      env: process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "unknown",
+      userId: req.user?.id ?? null,
+    })
+  );
   if (blocker) throw AppError.conflict("LIVE_SENDING_LOCKED", blocker);
   await requireCampaignMailbox(id);
   await prisma.$transaction(async (tx) => {

@@ -18,6 +18,22 @@ describe("resource visibility", () => {
     });
   });
 
+  it("allows FOUNDER to list all templates while keeping EMPLOYEE restricted", () => {
+    const privateCampaignTemplate = { id: "tpl-emp", scope: "CAMPAIGN", createdById: "emp-1" };
+
+    expect(visibleTemplatesWhere("founder-1", "FOUNDER")).toEqual({});
+    expect(canAccessTemplate(privateCampaignTemplate, { id: "founder-1", role: "FOUNDER" })).toBe(true);
+    expect(canAccessTemplate(privateCampaignTemplate, { id: "emp-2", role: "EMPLOYEE" })).toBe(false);
+    expect(visibleTemplatesWhere("emp-2", "EMPLOYEE")).toMatchObject({
+      OR: expect.arrayContaining([
+        { scope: "ORGANIZATION" },
+        { scope: "SHARED" },
+        { scope: "PERSONAL", createdById: "emp-2" },
+        { scope: "CAMPAIGN", createdById: "emp-2" },
+      ]),
+    });
+  });
+
   it("shows a list only to its owner or when shared, including migrated legacy lists", () => {
     const personal = { id: "list-1", createdById: "founder-1", isShared: false };
     const shared = { id: "list-2", createdById: "founder-1", isShared: true };

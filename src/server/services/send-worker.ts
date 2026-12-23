@@ -1117,7 +1117,18 @@ export class SendWorker {
 
     const blocker = liveSendingBlocker();
     if (blocker) {
-      for (const c of campaigns) await pauseCampaign(null, c.id, blocker).catch(() => undefined);
+      // Do NOT auto-pause SENDING campaigns in the shared database when this worker instance has
+      // ALLOW_LIVE_SENDING=false (e.g., a local dev server or preview deployment). Simply skip sending.
+      console.warn(
+        "[worker] live sending disabled on this instance; skipping cycle without pausing campaigns",
+        JSON.stringify({
+          liveSendingEnabled: false,
+          reasonCode: "LIVE_SENDING_DISABLED",
+          env: process.env.VERCEL_ENV ?? env.NODE_ENV,
+          automatic: true,
+          skippedCampaignIds: campaigns.map((c) => c.id),
+        })
+      );
       return { outcome: "idle", mailboxes: [] };
     }
 
