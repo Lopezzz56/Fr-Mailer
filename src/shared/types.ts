@@ -1619,6 +1619,7 @@ export interface ConversationDto {
   nextAction: string | null;
   nextActionDueAt: string | null;
   meetingAt: string | null;
+  meetingStatus?: "BOOKED" | "HELD" | "CANCELLED" | null;
   meetingNotes: string | null;
   outcome: string | null;
   lastMessageAt: string;

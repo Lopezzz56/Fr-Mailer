@@ -633,6 +633,10 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
         },
       });
       vi.spyOn(prisma.send, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.send, "findMany").mockResolvedValue([]);
+      vi.spyOn(prisma.suppressionEntry, "findMany").mockResolvedValue([]);
+      vi.spyOn(prisma.conversation, "findMany").mockResolvedValue([]);
+      vi.spyOn(prisma.campaignRecipientState, "findMany").mockResolvedValue([]);
       vi.spyOn(prisma.send, "update").mockResolvedValue({} as any);
       vi.spyOn(prisma.send, "count").mockResolvedValue(1);
       vi.spyOn(prisma.campaignRecipientState, "count").mockResolvedValue(1);

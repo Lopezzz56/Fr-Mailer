@@ -776,12 +776,31 @@ export async function sendOneDetailed(campaign: {
 
   // Stage 1 pre-send safety guard (after atomic claim, BEFORE SMTP, no DB lock held across SMTP)
   // Excludes current campaign; blocks hard-blocks always and blocks unless a valid non-stale override exists.
-  const preSend = await checkPreSendScreening({
-    campaignId: campaign.id,
-    campaignOwnerId: campaign.createdById ?? null,
-    campaignPurpose: ((campaign as any).outreachType ?? "CUSTOMER_OUTREACH") as any,
-    email: send.email,
-  }).catch(() => ({ allowed: true as const }));
+  // Fail-SAFE: if screening fails due to a DB/service error, defer cleanly to PENDING for retry instead of sending.
+  let preSend: Awaited<ReturnType<typeof checkPreSendScreening>>;
+  try {
+    preSend = await checkPreSendScreening({
+      campaignId: campaign.id,
+      campaignOwnerId: campaign.createdById ?? null,
+      campaignPurpose: ((campaign as any).outreachType ?? "CUSTOMER_OUTREACH") as any,
+      email: send.email,
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error(
+      "[worker] pre-send screening error; deferring send without dispatching SMTP",
+      JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, error: errMsg })
+    );
+    await prisma.send.update({
+      where: { id: send.id },
+      data: {
+        status: "PENDING",
+        attempts: { decrement: 1 },
+        lastError: "Deferred: pre-send screening check could not complete. Will retry automatically.",
+      },
+    });
+    return "failed";
+  }
   if (!preSend.allowed) {
     console.warn(
       "[worker] pre-send screening blocked",

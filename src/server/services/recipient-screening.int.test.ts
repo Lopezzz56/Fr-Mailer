@@ -4,6 +4,7 @@ import prisma from "../db.js";
 import {
   applyScreeningDecisions,
   checkPreSendScreening,
+  rescreenCampaignsForList,
   screenCampaignRecipients,
 } from "./recipient-screening.js";
 import { updateConversation } from "./conversation-service.js";
@@ -241,5 +242,54 @@ describe("Stage 1 — Smart Recipient Screening (PostgreSQL Integration)", () =>
     expect(stalePre.allowed).toBe(false);
     expect(cClean).toBeTruthy();
     expect(cUnsub).toBeTruthy();
+  });
+
+  it("refreshes screening when recipients are added/removed from a list and handles meeting transitions", async () => {
+    const newEmail = `added-${suffix}@hotel.test`;
+    const listCampaign = await createCampaign(empA.id, "ListSync", "CUSTOMER_OUTREACH", "DRAFT");
+
+    // Add a new contact and trigger rescreenCampaignsForList
+    const addedContact = await addContact(newEmail, "Newly Added");
+    await rescreenCampaignsForList(list.id);
+
+    const afterAdd = await screenCampaignRecipients(listCampaign.id);
+    expect(afterAdd.rows.some((r) => r.email.toLowerCase() === newEmail)).toBe(true);
+
+    // Book -> Cancel -> Held meeting transitions update screening properly
+    const otherCamp = await createCampaign(empB.id, "MeetingCycle", "CUSTOMER_OUTREACH", "SENDING");
+    const cv = await prisma.conversation.create({
+      data: {
+        campaignId: otherCamp.id,
+        contactId: addedContact.id,
+        recipientEmail: newEmail,
+        status: "CLOSED",
+        subject: "Intro",
+      },
+    });
+    await updateConversation(cv.id, { meetingStatus: "BOOKED", meetingAt: new Date("2026-12-29T10:00:00Z"), meetingNotes: "Initial slot" });
+    expect((await screenCampaignRecipients(listCampaign.id)).rows.find((r) => r.email.toLowerCase() === newEmail)?.category).toBe("MEETING_BOOKED");
+
+    await updateConversation(cv.id, { meetingStatus: "CANCELLED", meetingNotes: "Rescheduling later" });
+    const cancelledRow = (await screenCampaignRecipients(listCampaign.id)).rows.find((r) => r.email.toLowerCase() === newEmail);
+    expect(cancelledRow?.category).toBe("MEETING_CANCELLED");
+    expect(cancelledRow?.severity).toBe("CLEAR");
+
+    await updateConversation(cv.id, { meetingStatus: "HELD", meetingNotes: "Call went well" });
+    const heldRow = (await screenCampaignRecipients(listCampaign.id)).rows.find((r) => r.email.toLowerCase() === newEmail);
+    expect(heldRow?.category).toBe("MEETING_HELD");
+    expect(heldRow?.severity).toBe("WARN");
+
+    const cvDb = await prisma.conversation.findUniqueOrThrow({ where: { id: cv.id } });
+    expect(cvDb.meetingNotes).toBe("Call went well");
+    expect(cvDb.outcome).toBeNull();
+
+    // Remove the contact from the list and trigger rescreenCampaignsForList
+    await prisma.listMembership.deleteMany({ where: { contactListId: list.id, contactId: addedContact.id } });
+    await rescreenCampaignsForList(list.id);
+
+    const afterRemove = await prisma.campaignRecipientScreening.findUnique({
+      where: { campaignId_email: { campaignId: listCampaign.id, email: newEmail } },
+    });
+    expect(afterRemove).toBeNull();
   });
 });

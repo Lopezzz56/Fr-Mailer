@@ -60,6 +60,7 @@ export function toConversationDto(conv: {
   nextAction: string | null;
   nextActionDueAt: Date | null;
   meetingAt: Date | null;
+  meetingStatus?: MeetingStatus | null;
   meetingNotes: string | null;
   outcome: string | null;
   lastMessageAt: Date;
@@ -91,6 +92,7 @@ export function toConversationDto(conv: {
     nextAction: conv.nextAction,
     nextActionDueAt: conv.nextActionDueAt?.toISOString() ?? null,
     meetingAt: conv.meetingAt?.toISOString() ?? null,
+    meetingStatus: conv.meetingStatus ?? null,
     meetingNotes: conv.meetingNotes,
     outcome: conv.outcome,
     lastMessageAt: conv.lastMessageAt.toISOString(),

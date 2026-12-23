@@ -546,6 +546,11 @@ router.post(
     });
 
     await audit(req, { action: "campaign.create", entityType: "Campaign", entityId: campaign.id, metadata: { name: campaign.name } });
+    // Stage 1: Screen attached ContactList immediately on campaign creation
+    const { screenCampaignRecipients } = await import("../services/recipient-screening.js");
+    await screenCampaignRecipients(campaign.id).catch((err) => {
+      console.error("[screening] initial screen on campaign create failed:", campaign.id, err instanceof Error ? err.message : err);
+    });
     ok(res, await loadDetail(campaign.id), 201);
   })
 );
@@ -714,6 +719,16 @@ router.patch(
         statusDuringEdit: current.status,
       },
     });
+    // Stage 1: Re-screen immediately when ContactList or campaign purpose changes
+    if (
+      (input.contactListId && input.contactListId !== current.contactListId) ||
+      (input.outreachType && input.outreachType !== current.outreachType)
+    ) {
+      const { screenCampaignRecipients } = await import("../services/recipient-screening.js");
+      await screenCampaignRecipients(id).catch((err) => {
+        console.error("[screening] rescreen on campaign update failed:", id, err instanceof Error ? err.message : err);
+      });
+    }
     ok(res, await loadDetail(id, req.user!, "VIEW"));
   })
 );

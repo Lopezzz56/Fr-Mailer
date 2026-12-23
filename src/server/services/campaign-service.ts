@@ -348,6 +348,31 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
 
   work.review.ready = work.ready.length;
   work.review.issueCount = work.review.missingFields.length + work.review.suppressed.length;
+
+  // Stage 1: Fold deterministic per-recipient digests (rendered content, attachments, purpose)
+  // into contentHash so any change to recipients, content, attachments, or purpose invalidates approval.
+  const perRecipientPairs = [...work.ready]
+    .sort((a, b) => a.email.toLowerCase().localeCompare(b.email.toLowerCase()))
+    .map((r) => [
+      r.email.toLowerCase(),
+      hashString(
+        JSON.stringify({
+          email: r.email.toLowerCase(),
+          subject: r.rendered.subject,
+          html: r.rendered.html,
+          text: r.rendered.text,
+          attachmentIds: r.attachments.map((a) => a.id).sort(),
+          purpose: campaign.outreachType,
+        })
+      ),
+    ]);
+  work.review.contentHash = hashString(
+    JSON.stringify({
+      base: work.review.contentHash,
+      purpose: campaign.outreachType,
+      recipients: perRecipientPairs,
+    })
+  );
   work.review.templateBreakdown = eligibleTemplates.map((t) => ({
     templateId: t.id,
     templateName: t.name,
@@ -726,6 +751,7 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
             subject: r.rendered.subject,
             html: r.rendered.html,
             text: r.rendered.text,
+            attachmentIds: r.attachments.map((a) => a.id).sort(),
             purpose: screening.campaignPurpose,
             decision: sr.effectiveDecision,
             category: sr.category,

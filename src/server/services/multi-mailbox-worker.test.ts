@@ -994,5 +994,22 @@ describe("Multi-Mailbox Worker, Per-Mailbox Budgets & Vercel Wake-up Architectur
       const camp = store.campaigns.find((c) => c.id === "camp-live");
       expect(camp?.status).toBe("SENDING");
     });
+
+    it("10. fail-safe pre-send screening: DB error defers send back to PENDING without dispatching SMTP", async () => {
+      const store = setupInMemoryStore(Date.now());
+      store.addMailbox("mb-a", "a@focusrealm.org", "Mailbox A");
+      store.addCampaign("camp-fs", "mb-a", { status: "SENDING", sendRatePerMinute: 10 });
+      store.addPendingSend("s-fs-1", "camp-fs", "target@hotel.com");
+
+      vi.spyOn(prisma.conversation, "findMany").mockRejectedValueOnce(new Error("DB connection lost"));
+
+      const worker = new SendWorker();
+      await worker.tick();
+
+      expect(store.sentMessages).toHaveLength(0);
+      const sendRow = store.sends.find((s) => s.id === "s-fs-1");
+      expect(sendRow?.status).toBe("PENDING");
+      expect(sendRow?.lastError).toMatch(/pre-send screening/i);
+    });
   });
 });

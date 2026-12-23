@@ -18,6 +18,7 @@ import {
 } from "../services/email-verification.js";
 import { computeImportQuality, detectProspectListType } from "../services/classification.js";
 import { invalidateOverviewCache } from "./overview.js";
+import { rescreenCampaignsForList } from "../services/recipient-screening.js";
 import { visibleListsWhere } from "../lib/resource-visibility.js";
 import {
   ALL_SHEETS,
@@ -328,6 +329,13 @@ router.post(
             update: {},
           });
         }
+        await Promise.all(
+          listIds.map((contactListId) =>
+            rescreenCampaignsForList(contactListId).catch((err) => {
+              console.error("[screening] rescreen on contact list attach failed:", contactListId, err instanceof Error ? err.message : err);
+            })
+          )
+        );
       }
       const updated = await prisma.contact.findUnique({ where: { id: existing.id }, include: contactInclude });
       ok(res, (await toContactDtos([updated!], req.user!.id))[0], 200);
@@ -343,6 +351,15 @@ router.post(
       include: contactInclude,
     });
     enqueueContactVerification([contact]);
+    if (listIds.length > 0) {
+      await Promise.all(
+        listIds.map((contactListId) =>
+          rescreenCampaignsForList(contactListId).catch((err) => {
+            console.error("[screening] rescreen on contact create failed:", contactListId, err instanceof Error ? err.message : err);
+          })
+        )
+      );
+    }
     invalidateContactsCache();
     await audit(req, { action: "contact.create", entityType: "Contact", entityId: contact.id, metadata: { email: contact.email } });
     ok(res, (await toContactDtos([contact], req.user!.id))[0], 201);

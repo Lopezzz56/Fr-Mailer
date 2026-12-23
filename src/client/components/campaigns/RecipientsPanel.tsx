@@ -93,31 +93,37 @@ function ConversationReplyWorkspace({
   const conv = convQuery.data;
 
   const [status, setStatus] = useState<ConversationStatus | "">("");
-  const [outcomeNote, setOutcomeNote] = useState("");
-  const [meetingBooked, setMeetingBooked] = useState(false);
+  const [meetingStatus, setMeetingStatus] = useState<"" | "BOOKED" | "HELD" | "CANCELLED">("");
+  const [meetingAtInput, setMeetingAtInput] = useState("");
+  const [meetingNotes, setMeetingNotes] = useState("");
   const [expandedHtmlMsgId, setExpandedHtmlMsgId] = useState<string | null>(null);
   const [expandedQuotedMsgId, setExpandedQuotedMsgId] = useState<string | null>(null);
 
   useEffect(() => {
     if (conv) {
       setStatus(conv.status);
-      setOutcomeNote(conv.outcome || "");
-      setMeetingBooked(conv.status === "MEETING_SCHEDULED" || Boolean(conv.meetingAt));
+      const inferredStatus =
+        conv.meetingStatus ??
+        (conv.status === "MEETING_SCHEDULED" || Boolean(conv.meetingAt) ? "BOOKED" : "");
+      setMeetingStatus(inferredStatus);
+      setMeetingAtInput(conv.meetingAt ? new Date(conv.meetingAt).toISOString().slice(0, 16) : "");
+      setMeetingNotes(conv.meetingNotes || "");
     }
-  }, [conv?.id, conv?.status, conv?.outcome, conv?.meetingAt]);
+  }, [conv?.id, conv?.status, conv?.meetingStatus, conv?.meetingNotes, conv?.meetingAt]);
 
   const updateConv = useMutation({
     mutationFn: (data: Partial<{
       status: ConversationStatus;
-      outcome: string | null;
+      meetingStatus: "BOOKED" | "HELD" | "CANCELLED" | null;
       meetingAt: string | null;
+      meetingNotes: string | null;
     }>) =>
       api.patch<ConversationDto>(`/api/conversations/${conv!.id}`, {
         ...data,
       }),
     onSuccess: async () => {
       await convQuery.refetch();
-      toast.success("Outcome updated", "Conversation status updated.");
+      toast.success("Outcome updated", "Conversation status and meeting details saved.");
       // Invalidate caches in background without blocking button state
       invalidate("campaigns");
       invalidate("overview");
@@ -176,7 +182,7 @@ function ConversationReplyWorkspace({
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
               <div>
                 <label htmlFor="conv-status-select" className="block text-xs font-medium text-ink-subtle mb-1">
                   Status / Outcome
@@ -188,9 +194,7 @@ function ConversationReplyWorkspace({
                     const newStatus = e.target.value as ConversationStatus;
                     setStatus(newStatus);
                     if (newStatus === "MEETING_SCHEDULED") {
-                      setMeetingBooked(true);
-                    } else if (newStatus === "NOT_INTERESTED" || newStatus === "CLOSED") {
-                      setMeetingBooked(false);
+                      setMeetingStatus("BOOKED");
                     }
                   }}
                   disabled={updateConv.isPending}
@@ -206,33 +210,51 @@ function ConversationReplyWorkspace({
                 </select>
               </div>
 
-              <div className="flex items-center gap-2 h-9 px-3 rounded-lg border border-line bg-surface-muted/30">
-                <input
-                  type="checkbox"
-                  id="meeting-booked-check"
-                  checked={meetingBooked}
+              <div>
+                <label htmlFor="conv-meeting-status" className="block text-xs font-medium text-ink-subtle mb-1">
+                  Meeting Status
+                </label>
+                <select
+                  id="conv-meeting-status"
+                  value={meetingStatus}
                   onChange={(e) => {
-                    const isBooked = e.target.checked;
-                    setMeetingBooked(isBooked);
-                    if (isBooked && (status === "NEEDS_REPLY" || status === "WAITING_FOR_CONTACT" || status === "MEETING_COORDINATION" || !status)) {
+                    const val = e.target.value as "" | "BOOKED" | "HELD" | "CANCELLED";
+                    setMeetingStatus(val);
+                    if (val === "BOOKED" && (status === "NEEDS_REPLY" || status === "WAITING_FOR_CONTACT" || status === "MEETING_COORDINATION" || !status)) {
                       setStatus("MEETING_SCHEDULED");
                     }
                   }}
                   disabled={updateConv.isPending}
-                  className="h-4 w-4 rounded border-line text-brand focus:ring-brand"
-                />
-                <label htmlFor="meeting-booked-check" className="text-xs font-medium text-ink cursor-pointer select-none">
-                  Meeting Booked
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-ink hover:border-line-strong focus:outline-none focus:ring-1 focus:ring-brand"
+                >
+                  <option value="">No meeting</option>
+                  <option value="BOOKED">Booked (blocks outreach)</option>
+                  <option value="HELD">Held (warning only)</option>
+                  <option value="CANCELLED">Cancelled (no restriction)</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="conv-meeting-at" className="block text-xs font-medium text-ink-subtle mb-1">
+                  Meeting Date &amp; Time
                 </label>
+                <input
+                  id="conv-meeting-at"
+                  type="datetime-local"
+                  value={meetingAtInput}
+                  onChange={(e) => setMeetingAtInput(e.target.value)}
+                  disabled={updateConv.isPending}
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-ink hover:border-line-strong focus:outline-none focus:ring-1 focus:ring-brand"
+                />
               </div>
             </div>
 
             <div>
               <TextField
-                label="Note (Optional)"
-                placeholder="e.g. Intro call planned next week or requested pricing deck..."
-                value={outcomeNote}
-                onChange={(e) => setOutcomeNote(e.target.value)}
+                label="Meeting Notes (Optional)"
+                placeholder="e.g. Intro call planned next week or key discussion takeaways..."
+                value={meetingNotes}
+                onChange={(e) => setMeetingNotes(e.target.value)}
               />
             </div>
 
@@ -244,8 +266,9 @@ function ConversationReplyWorkspace({
                 onClick={() =>
                   updateConv.mutate({
                     status: (status as ConversationStatus) || undefined,
-                    meetingAt: meetingBooked ? (conv.meetingAt || new Date().toISOString()) : null,
-                    outcome: outcomeNote.trim() || null,
+                    meetingStatus: meetingStatus || null,
+                    meetingAt: meetingAtInput ? new Date(meetingAtInput).toISOString() : null,
+                    meetingNotes: meetingNotes.trim() || null,
                   })
                 }
               >
