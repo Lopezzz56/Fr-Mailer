@@ -74,8 +74,11 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
   const queryClient = useQueryClient();
   const canOverride = canRoleOverrideScreeningBlock(user?.role);
 
-  const [filter, setFilter] = useState<"ALL" | "HARD_BLOCK" | "BLOCK" | "WARN" | "STALE" | "CLEAR">("ALL");
+  const [filter, setFilter] = useState<"ALL" | "PREV_CONTACTED" | "NOT_CONTACTED" | "WARN" | "BLOCK" | "HARD_BLOCK" | "STALE">("ALL");
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [showAll, setShowAll] = useState(false);
+  const PAGE_SIZE = 50;
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [overrideTarget, setOverrideTarget] = useState<ScreeningRow | null>(null);
   const [overrideReason, setOverrideReason] = useState("");
@@ -85,6 +88,12 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
     queryFn: () => api.get<ScreeningResponse>(`/api/campaigns/${campaignId}/screening`),
     staleTime: 20_000,
   });
+
+  const refreshScreening = () =>
+    queryClient.fetchQuery({
+      queryKey: ["campaign-screening", campaignId],
+      queryFn: () => api.get<ScreeningResponse>(`/api/campaigns/${campaignId}/screening?refresh=true`),
+    });
 
   const decide = useMutation({
     mutationFn: (payload: { emails: string[]; decision: ScreeningDecision; reason?: string }) =>
@@ -113,15 +122,39 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
   const data = query.data?.data;
   const rows = data?.rows ?? [];
 
+  const counts = useMemo(() => {
+    let prevContacted = 0;
+    let notContacted = 0;
+    let warn = 0;
+    let block = 0;
+    let hardBlock = 0;
+    let stale = 0;
+    for (const r of rows) {
+      if (r.evidence.latestSend) prevContacted++;
+      else if (r.category === "NEVER_CONTACTED") notContacted++;
+      if (r.severity === "WARN") warn++;
+      if (r.severity === "BLOCK") block++;
+      if (r.severity === "HARD_BLOCK") hardBlock++;
+      if (r.stale) stale++;
+    }
+    return { all: rows.length, prevContacted, notContacted, warn, block, hardBlock, stale };
+  }, [rows]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return rows.filter((r) => {
+      if (filter === "PREV_CONTACTED" && !r.evidence.latestSend) return false;
+      if (filter === "NOT_CONTACTED" && (r.evidence.latestSend || r.category !== "NEVER_CONTACTED")) return false;
       if (filter === "STALE" && !r.stale) return false;
-      if (filter !== "ALL" && filter !== "STALE" && r.severity !== filter) return false;
+      if ((filter === "WARN" || filter === "BLOCK" || filter === "HARD_BLOCK") && r.severity !== filter) return false;
       if (q && !r.email.toLowerCase().includes(q) && !r.name.toLowerCase().includes(q)) return false;
       return true;
     });
   }, [rows, filter, search]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleRows = showAll ? filtered : filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
   if (query.isPending) {
     return (
@@ -155,7 +188,7 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
       title="Recipient screening"
       description={`${num(s.total)} total · ${num(s.neverContacted)} new · ${num(s.previouslyContacted)} previously contacted · ${num(s.blocked)} blocked · ${num(s.excluded)} excluded (${CAMPAIGN_OUTREACH_TYPE_LABELS[data.campaignPurpose] ?? data.campaignPurpose})`}
       actions={
-        <Button size="sm" variant="ghost" loading={query.isFetching} onClick={() => query.refetch()} icon={<RefreshCw className="h-3.5 w-3.5" />}>
+        <Button size="sm" variant="ghost" loading={query.isFetching} onClick={() => void refreshScreening()} icon={<RefreshCw className="h-3.5 w-3.5" />}>
           Re-screen
         </Button>
       }
@@ -166,18 +199,19 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
           <div className="flex flex-wrap items-center gap-1">
             {(
               [
-                ["ALL", "All"],
-                ["BLOCK", "Blocked"],
-                ["HARD_BLOCK", "Hard block"],
-                ["WARN", "Warnings"],
-                ["STALE", "Stale"],
-                ["CLEAR", "Clear"],
+                ["ALL", `All (${num(counts.all)})`],
+                ["PREV_CONTACTED", `Previously contacted (${num(counts.prevContacted)})`],
+                ["WARN", `Warnings (${num(counts.warn)})`],
+                ["BLOCK", `Blocked (${num(counts.block)})`],
+                ["HARD_BLOCK", `Hard block (${num(counts.hardBlock)})`],
+                ["NOT_CONTACTED", `Not contacted (${num(counts.notContacted)})`],
+                ...(counts.stale > 0 ? ([["STALE", `Stale (${num(counts.stale)})`]] as const) : []),
               ] as const
             ).map(([key, label]) => (
               <button
                 key={key}
                 type="button"
-                onClick={() => setFilter(key)}
+                onClick={() => { setFilter(key); setPage(1); }}
                 className={cn(
                   "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors",
                   filter === key ? "bg-ink text-white" : "text-ink-subtle hover:text-ink hover:bg-surface-muted"
@@ -277,7 +311,7 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
               </tr>
             </thead>
             <tbody className="divide-y divide-line/60">
-              {filtered.slice(0, 100).map((r) => {
+              {visibleRows.map((r) => {
                 const ev = r.evidence;
                 const badgeTone =
                   r.severity === "HARD_BLOCK" || r.severity === "BLOCK"
@@ -408,10 +442,44 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
               )}
             </tbody>
           </table>
-          {filtered.length > 100 && (
-            <p className="border-t border-line px-3 py-2 text-[11px] text-ink-subtle">
-              Showing first 100 of {num(filtered.length)} matching recipients.
-            </p>
+          {filtered.length > PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 text-[11px] text-ink-subtle">
+              <span>
+                {showAll
+                  ? `Showing all ${num(filtered.length)} matching recipients.`
+                  : `Showing ${(safePage - 1) * PAGE_SIZE + 1}–${Math.min(safePage * PAGE_SIZE, filtered.length)} of ${num(filtered.length)} matching recipients.`}
+              </span>
+              <div className="flex items-center gap-2">
+                {!showAll && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      className="font-medium text-ink disabled:opacity-40 hover:underline"
+                    >
+                      Previous
+                    </button>
+                    <span>Page {safePage} of {totalPages}</span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      className="font-medium text-ink disabled:opacity-40 hover:underline"
+                    >
+                      Next
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowAll((v) => !v)}
+                  className="font-medium text-brand hover:underline"
+                >
+                  {showAll ? "Paginate" : `Show all (${num(filtered.length)})`}
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>
