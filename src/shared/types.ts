@@ -899,6 +899,9 @@ export interface CampaignAnalyticsSummaryDto {
   campaignName: string;
   totalRecipients: number;
   totalSends?: number;
+  activeSends?: number;
+  pendingSends?: number;
+  cancelledSends?: number;
   uniqueReachedCount?: number;
   totalInboundMessages?: number;
   attemptedSends: number;

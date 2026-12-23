@@ -109,6 +109,10 @@ export async function getCampaignAnalytics(campaignId: string): Promise<Campaign
   }
 
   const totalSends = sends.length;
+  const cancelledSends = sends.filter((s) => s.status === "CANCELLED").length;
+  const skippedSends = sends.filter((s) => s.status === "SKIPPED").length;
+  const pendingSends = sends.filter((s) => s.status === "PENDING" || s.status === "CLAIMED").length;
+  const activeSends = Math.max(0, totalSends - cancelledSends - skippedSends);
   const totalRecipients = sendsByEmail.size;
   let attemptedSends = 0;
   let providerAcceptedCount = 0;
@@ -241,7 +245,10 @@ export async function getCampaignAnalytics(campaignId: string): Promise<Campaign
   const stepReachedEmails = new Map<number, Set<string>>();
 
   for (const send of sends) {
-    attemptedSends += Math.max(1, send.attempts);
+    // Only count rows that were actually attempted (never inflate with CANCELLED/SKIPPED/unattempted PENDING).
+    if (send.status === "SENT" || send.status === "FAILED" || send.status === "UNKNOWN" || send.attempts > 0) {
+      attemptedSends += Math.max(1, send.attempts);
+    }
     const isSent = send.status === "SENT";
     const isBounced = Boolean(send.bouncedAt || (send.status === "FAILED" && send.attempts > 0));
     const isReplied = Boolean(send.repliedAt);
@@ -461,6 +468,9 @@ export async function getCampaignAnalytics(campaignId: string): Promise<Campaign
     campaignName: campaign.name,
     totalRecipients,
     totalSends,
+    activeSends,
+    pendingSends,
+    cancelledSends,
     uniqueReachedCount,
     totalInboundMessages,
     attemptedSends,

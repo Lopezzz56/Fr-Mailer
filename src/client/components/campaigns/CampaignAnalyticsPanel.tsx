@@ -21,6 +21,8 @@ export function CampaignAnalyticsPanel({ campaignId }: Props) {
   const hasActivity = a.attemptedSends > 0 || a.providerAcceptedCount > 0;
   const uniqueReached = a.uniqueReachedCount ?? a.providerAcceptedCount;
   const totalSends = a.totalSends ?? a.attemptedSends;
+  const cancelledSends = a.cancelledSends ?? 0;
+  const activeSends = a.activeSends ?? Math.max(0, totalSends - cancelledSends);
   const deliveryRate = a.attemptedSends > 0 ? (a.providerAcceptedCount / a.attemptedSends) * 100 : 0;
   const replyOfReached = uniqueReached > 0 ? (a.repliedCount / uniqueReached) * 100 : 0;
   const positiveTotal = a.positiveRepliesCount + a.meetingsBookedCount;
@@ -59,7 +61,11 @@ export function CampaignAnalyticsPanel({ campaignId }: Props) {
             Unique Recipients
           </div>
           <p className="mt-2 text-2xl font-semibold tracking-tight text-ink">{num(a.totalRecipients)}</p>
-          <p className="mt-1 text-xs text-ink-faint">{num(totalSends)} scheduled touches</p>
+          <p className="mt-1 text-xs text-ink-faint">
+            {cancelledSends > 0
+              ? `${num(activeSends)} active · ${num(cancelledSends)} cancelled`
+              : `${num(totalSends)} email touches`}
+          </p>
         </div>
 
         <div className="rounded-xl border border-line bg-surface p-4 shadow-sm">

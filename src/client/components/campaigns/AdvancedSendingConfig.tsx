@@ -139,7 +139,18 @@ export function AdvancedSendingConfig({
       {!hideInitialSend && (
         <div className="rounded-lg border border-line bg-surface-muted/30 p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-ink">Initial Email (Step 0)</span>
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-ink">Initial Email (Step 0)</span>
+              {value.initialSendAt ? (
+                <span className="rounded bg-brand/10 px-1.5 py-0.5 text-[10px] font-medium text-brand">
+                  Scheduled
+                </span>
+              ) : (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                  Starts immediately
+                </span>
+              )}
+            </div>
             {value.initialSendAt && (
               <button
                 type="button"
@@ -166,10 +177,12 @@ export function AdvancedSendingConfig({
               />
             </div>
             <div className="min-w-0">
-              <label className="mb-1 block text-[11px] text-ink-subtle">Time</label>
+              <label className="mb-1 block text-[11px] text-ink-subtle">
+                Time {initialParts.date ? `(${value.timezone})` : "(select a date first)"}
+              </label>
               <input
                 type="time"
-                value={initialParts.time || "09:00"}
+                value={initialParts.date ? initialParts.time || "09:00" : ""}
                 disabled={!initialParts.date}
                 onChange={(e) =>
                   onChange({
@@ -279,7 +292,9 @@ export function AdvancedSendingConfig({
                 {item.stepIndex === 0 ? "Initial Email" : `Follow-up ${item.stepIndex}`}
               </span>
               <span className={item.skippedAfterEndDate ? "text-amber-700 line-through" : "text-ink-muted"}>
-                {item.stepIndex === 0 && !value.initialSendAt ? "Immediate on start" : item.formatted}
+                {item.stepIndex === 0 && !value.initialSendAt
+                  ? "Starts immediately on confirmation (not scheduled)"
+                  : item.formatted}
                 {item.skippedAfterEndDate ? " (after end date — skipped)" : ""}
               </span>
             </li>
