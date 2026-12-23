@@ -622,7 +622,7 @@ export async function sendOneDetailed(campaign: {
 
   // Re-check the campaign, suppression list, and email validity at the last moment
   const [current, suppression, contactRecord] = await Promise.all([
-    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, scheduleConfig: true } }),
+    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, scheduleConfig: true, automationMode: true } }),
     prisma.suppressionEntry.findUnique({ where: { email: send.email } }),
     prisma.contact.findUnique({ where: { email: send.email }, select: { emailVerificationStatus: true, emailVerificationReason: true } }),
   ]);
@@ -720,7 +720,6 @@ export async function sendOneDetailed(campaign: {
         where: {
           id: send.id,
           status: "CLAIMED",
-          ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
           ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
         },
         data: {
@@ -738,7 +737,6 @@ export async function sendOneDetailed(campaign: {
         where: {
           id: send.id,
           status: "CLAIMED",
-          ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
           ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
         },
         data: { status: "PENDING", attempts: { decrement: 1 }, lastError: `Deferred: ${inboxHealth.reason}` },
@@ -907,11 +905,10 @@ export async function sendOneDetailed(campaign: {
   const claimWhere: Prisma.SendWhereInput = {
     id: send.id,
     status: "CLAIMED",
-    ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
     ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
   };
   const [freshSend, freshCampaign, freshRecipientState] = await Promise.all([
-    prisma.send.findUnique({ where: { id: send.id }, select: { status: true, claimedAt: true, attempts: true } }),
+    prisma.send.findUnique({ where: { id: send.id }, select: { status: true, attempts: true } }),
     prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true } }),
     prisma.campaignRecipientState?.findUnique?.({
       where: { campaignId_email: { campaignId: campaign.id, email: send.email } },
@@ -921,8 +918,7 @@ export async function sendOneDetailed(campaign: {
   if (
     !freshSend ||
     freshSend.status !== "CLAIMED" ||
-    (send.claimedAt && freshSend.claimedAt && freshSend.claimedAt.getTime() !== send.claimedAt.getTime()) ||
-    freshSend.attempts !== send.attempts
+    (send.attempts !== undefined && freshSend.attempts !== send.attempts)
   ) {
     console.warn(
       "[worker] aborting SMTP dispatch because send claim was cancelled or superseded",

@@ -155,12 +155,13 @@ describe("Follow-up Sequence End-to-End Workflow & Safeguards", () => {
     vi.spyOn(prisma, "$transaction").mockImplementation(async (cb: any) => {
       const mockTx = {
         send: {
-          update: vi.fn().mockImplementation((args: any) => {
+          updateMany: vi.fn().mockImplementation((args: any) => {
             approvedSendUpdate = args.data;
-            return Promise.resolve(args.data);
+            return Promise.resolve({ count: 1 });
           }),
         },
         campaignRecipientState: {
+          findUnique: vi.fn().mockResolvedValue({ state: "AWAITING_APPROVAL" }),
           updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         },
       };

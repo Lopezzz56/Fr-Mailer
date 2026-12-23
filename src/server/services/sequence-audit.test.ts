@@ -563,14 +563,14 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
         updatedAt: new Date(),
       } as any);
 
-      const updateSpy = vi.spyOn(prisma.send, "update").mockResolvedValue({} as any);
+      const updateSpy = vi.spyOn(prisma.send, "updateMany").mockResolvedValue({ count: 1 } as any);
       const transportSpy = vi.spyOn(mailer, "getTransport");
 
       const didWork = await sendOne({ id: "camp-defer", fromName: "FR Team", replyTo: null });
       expect(didWork).toBe(false); // Deferred
       expect(updateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: "send-fu-defer" },
+          where: expect.objectContaining({ id: "send-fu-defer", status: "CLAIMED" }),
           data: expect.objectContaining({
             status: "PENDING",
             attempts: { decrement: 1 },
@@ -632,11 +632,13 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
           identityApprovedById: null,
         },
       });
-      vi.spyOn(prisma.send, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.send, "findUnique").mockResolvedValue({ status: "CLAIMED", claimedAt: null, attempts: 1 } as any);
+      vi.spyOn(prisma.campaignRecipientScreening, "findUnique").mockResolvedValue(null);
       vi.spyOn(prisma.send, "findMany").mockResolvedValue([]);
       vi.spyOn(prisma.suppressionEntry, "findMany").mockResolvedValue([]);
       vi.spyOn(prisma.conversation, "findMany").mockResolvedValue([]);
       vi.spyOn(prisma.campaignRecipientState, "findMany").mockResolvedValue([]);
+      vi.spyOn(prisma.send, "updateMany").mockResolvedValue({ count: 1 } as any);
       vi.spyOn(prisma.send, "update").mockResolvedValue({} as any);
       vi.spyOn(prisma.send, "count").mockResolvedValue(1);
       vi.spyOn(prisma.campaignRecipientState, "count").mockResolvedValue(1);
