@@ -34,7 +34,12 @@ import { getPersonalMailboxStatus } from "../services/personal-mailbox.js";
 import { resolveAndValidateCampaignSender } from "../services/sender-identity.js";
 import { getCampaignAnalytics, recordSendOutcome } from "../services/analytics-service.js";
 import { listCampaignRecipients } from "../services/campaign-recipients.js";
-import { selectTemplateForRecipient, type EligibleTemplate, type SelectionContext } from "../services/template-selection.js";
+import {
+  detectCampaignAssignmentMode,
+  resolveCampaignTemplateForStep,
+  type EligibleTemplate,
+  type SequenceStepTemplateEntry,
+} from "../services/template-selection.js";
 import { inferPersonaFromTitle, inferSegmentFromCompany } from "../services/classification.js";
 import { contactMergeData, htmlToText, renderEmail, type TemplateParts } from "../../shared/merge.js";
 import { synthesizeRecipientPersonalization } from "../../shared/partner-intelligence.js";
@@ -225,21 +230,47 @@ router.post(
     const fallback = eligibleTemplates.find((t) => t.isFallback) ?? eligibleTemplates[0]!;
     const defId = defaultTemplateId || fallback.id;
 
-    const selectionContext: SelectionContext = {
-      templates: eligibleTemplates,
-      rules: rules.map((r, i) => ({
-        id: `sim-rule-${i}`,
-        templateId: r.templateId,
-        priority: r.priority,
-        hotelSegment: r.hotelSegment,
-        contactPersona: r.contactPersona,
-        requiresVerified: r.requiresVerified,
-        minConfidence: r.minConfidence,
-        city: r.city,
-        description: r.description,
-      })),
-      defaultTemplateId: defId,
-    };
+    const simRules = rules.map((r, i) => ({
+      id: `sim-rule-${i}`,
+      templateId: r.templateId,
+      priority: r.priority,
+      hotelSegment: r.hotelSegment,
+      contactPersona: r.contactPersona,
+      requiresVerified: r.requiresVerified,
+      minConfidence: r.minConfidence,
+      city: r.city,
+      description: r.description,
+    }));
+    const simSequenceSteps: SequenceStepTemplateEntry[] = campaignId
+      ? (
+          await prisma.campaignSequenceStep.findMany({
+            where: { campaignId },
+            include: { template: true },
+            orderBy: { stepIndex: "asc" },
+          })
+        ).map((st) => ({
+          stepIndex: st.stepIndex,
+          templateId: st.templateId,
+          template: st.template
+            ? {
+                id: st.template.id,
+                name: st.template.name,
+                subject: st.template.subject,
+                bodyHtml: st.template.bodyHtml,
+                bodyText: st.template.bodyText,
+                version: st.template.version,
+                isFallback: false,
+              }
+            : null,
+          purpose: st.purpose,
+          delayDays: st.delayDays,
+          delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+        }))
+      : [];
+    const simMode = detectCampaignAssignmentMode(simRules);
+    const simOverrides = new Map(
+      overrides.map((o) => [o.contactId, { contactId: o.contactId, templateId: o.templateId, reason: o.reason }])
+    );
 
     const countsByTemplate = new Map<string, number>();
     for (const t of eligibleTemplates) countsByTemplate.set(t.id, 0);
@@ -300,8 +331,26 @@ router.post(
         }
       }
 
-      const selection = selectTemplateForRecipient(
-        {
+      const selection = resolveCampaignTemplateForStep({
+        mode: simMode,
+        sequenceStep: 0,
+        defaultTemplateId: defId,
+        defaultTemplate: templateMap.get(defId)
+          ? {
+              id: templateMap.get(defId)!.id,
+              name: templateMap.get(defId)!.name,
+              subject: templateMap.get(defId)!.subject,
+              bodyHtml: templateMap.get(defId)!.bodyHtml,
+              bodyText: templateMap.get(defId)!.bodyText,
+              version: templateMap.get(defId)!.version,
+              isFallback: true,
+            }
+          : fallback,
+        eligibleTemplates,
+        sequenceSteps: simSequenceSteps,
+        rules: simRules,
+        overrides: simOverrides,
+        recipient: {
           id: contact.id,
           email: contact.email,
           firstName: contact.firstName,
@@ -316,8 +365,7 @@ router.post(
           contactPersonaStatus: effectivePersonaStatus,
           customFields: customMap,
         },
-        selectionContext
-      );
+      });
 
       const ov = overrideMap.get(contact.id);
       let rendered: ReturnType<typeof renderEmail>;
@@ -1029,6 +1077,7 @@ router.get(
           template: true,
           campaignTemplates: { include: { template: true }, orderBy: { priority: "asc" } },
           rules: { include: { template: true }, orderBy: { priority: "asc" } },
+          sequenceSteps: { include: { template: true }, orderBy: { stepIndex: "asc" } },
         },
       }),
       prisma.contact.findUnique({ where: { id: contactId } }),
@@ -1083,8 +1132,56 @@ router.get(
       ? contact.contactPersona
       : (perInferred && perInferred.value !== "UNKNOWN" ? perInferred.value : null);
 
-    const selection = selectTemplateForRecipient(
-      {
+    const previewDefaultTemplate: EligibleTemplate = {
+      id: campaign.template.id,
+      name: campaign.template.name,
+      subject: campaign.template.subject,
+      bodyHtml: campaign.template.bodyHtml,
+      bodyText: campaign.template.bodyText,
+      version: campaign.template.version,
+      isFallback: true,
+    };
+    const previewSequenceSteps: SequenceStepTemplateEntry[] = campaign.sequenceSteps.map((st) => ({
+      stepIndex: st.stepIndex,
+      templateId: st.templateId,
+      template: st.template
+        ? {
+            id: st.template.id,
+            name: st.template.name,
+            subject: st.template.subject,
+            bodyHtml: st.template.bodyHtml,
+            bodyText: st.template.bodyText,
+            version: st.template.version,
+            isFallback: false,
+          }
+        : null,
+      purpose: st.purpose,
+      delayDays: st.delayDays,
+      delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+    }));
+    const previewOverrides = override
+      ? new Map([[override.contactId, { contactId: override.contactId, templateId: override.templateId, reason: override.reason }]])
+      : undefined;
+
+    const selection = resolveCampaignTemplateForStep({
+      sequenceStep: 0,
+      defaultTemplateId: campaign.templateId,
+      defaultTemplate: previewDefaultTemplate,
+      eligibleTemplates,
+      sequenceSteps: previewSequenceSteps,
+      rules: campaign.rules.map((r) => ({
+        id: r.id,
+        templateId: r.templateId,
+        priority: r.priority,
+        hotelSegment: r.hotelSegment,
+        contactPersona: r.contactPersona,
+        requiresVerified: r.requiresVerified,
+        minConfidence: r.minConfidence,
+        city: r.city,
+        description: r.description,
+      })),
+      overrides: previewOverrides,
+      recipient: {
         id: contact.id,
         email: contact.email,
         firstName: contact.firstName,
@@ -1099,22 +1196,7 @@ router.get(
         contactPersonaStatus: contact.contactPersonaStatus ?? perInferred?.status,
         customFields: customMap,
       },
-      {
-        templates: eligibleTemplates,
-        rules: campaign.rules.map((r) => ({
-          id: r.id,
-          templateId: r.templateId,
-          priority: r.priority,
-          hotelSegment: r.hotelSegment,
-          contactPersona: r.contactPersona,
-          requiresVerified: r.requiresVerified,
-          minConfidence: r.minConfidence,
-          city: r.city,
-          description: r.description,
-        })),
-        defaultTemplateId: fallback.id,
-      }
-    );
+    });
 
     const targetTemplate = override?.template ?? selection.template;
     const defaultRender = renderEmail(

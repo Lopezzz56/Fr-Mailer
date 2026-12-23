@@ -92,6 +92,36 @@ export interface SelectionContext {
   rules: SelectionRule[];
   overrides?: Map<string, RecipientOverride> | Record<string, RecipientOverride>;
   defaultTemplateId: string;
+  /** When false, disables automatic keyword-based vertical routing and partner/institute fallback swaps. */
+  allowVerticalRouting?: boolean;
+}
+
+export type CampaignAssignmentMode = "SEQUENCE_ONLY" | "RULE_BASED";
+
+export interface SequenceStepTemplateEntry {
+  stepIndex: number;
+  templateId: string;
+  template?: EligibleTemplate | null;
+  purpose?: string;
+  delayDays?: number;
+  delayBusinessDaysOnly?: boolean;
+}
+
+export interface ResolvedTemplateResult {
+  templateId: string;
+  templateName: string;
+  templateVersion: number;
+  template: EligibleTemplate;
+  sequenceStep: number;
+  mode: CampaignAssignmentMode;
+  assignmentSource: "SEQUENCE" | "OVERRIDE" | "RULE" | "FALLBACK";
+  ruleId: string | null;
+  rulePriority: number | null;
+  explanation: string;
+}
+
+export function detectCampaignAssignmentMode(rules: Pick<SelectionRule, "id">[] | undefined | null): CampaignAssignmentMode {
+  return rules && rules.length > 0 ? "RULE_BASED" : "SEQUENCE_ONLY";
 }
 
 function isVerifiedStatus(status?: EnrichmentStatus | null): boolean {
@@ -284,7 +314,7 @@ export function selectTemplateForRecipient(
       ? "HOTEL"
       : "GENERAL";
 
-  if (recipientVertical !== "GENERAL" && templates.length > 1) {
+  if (context.allowVerticalRouting !== false && recipientVertical !== "GENERAL" && templates.length > 1) {
     const fallbackVertical = detectTemplateVertical(fallbackTemplate);
     const fallbackMismatch = fallbackVertical !== "GENERAL" && fallbackVertical !== recipientVertical;
 
@@ -327,7 +357,7 @@ export function selectTemplateForRecipient(
   const isPartner = effectiveSegment === "CO_PARTNERSHIP" || effectivePersona === "PARTNERSHIP_DIRECTOR";
   // Safety guard: If recipient is a partner, but the chosen fallback template is an Institute/Hiring template,
   // pick a non-hiring alternative if one exists in the campaign:
-  if (isPartner && detectTemplateVertical(fallbackTemplate) === "INSTITUTE") {
+  if (context.allowVerticalRouting !== false && isPartner && detectTemplateVertical(fallbackTemplate) === "INSTITUTE") {
     const nonHiringAlternative = templates.find((t) => detectTemplateVertical(t) !== "INSTITUTE");
     if (nonHiringAlternative) {
       finalFallback = nonHiringAlternative;
@@ -360,4 +390,169 @@ export function evaluateCampaignRecipients(
     results.set(r.id, selectTemplateForRecipient(r, context));
   }
   return results;
+}
+
+export interface ResolveCampaignTemplateInput {
+  mode?: CampaignAssignmentMode;
+  sequenceStep?: number;
+  defaultTemplateId: string;
+  defaultTemplate?: EligibleTemplate | null;
+  eligibleTemplates: EligibleTemplate[];
+  sequenceSteps?: SequenceStepTemplateEntry[];
+  rules?: SelectionRule[];
+  overrides?: Map<string, RecipientOverride> | Record<string, RecipientOverride>;
+  recipient?: RecipientProfile | null;
+}
+
+/**
+ * Single authoritative template resolver for review, simulation, recipient preview,
+ * test send, approval, and sequence follow-up checks.
+ *
+ * - For sequenceStep > 0: strictly resolves from sequenceSteps[stepIndex]. Never uses fallback or rules.
+ * - For sequenceStep === 0 in SEQUENCE_ONLY mode (default when no rules exist):
+ *     * Honors explicit recipient override (validated against campaign template set).
+ *     * Otherwise ALWAYS uses explicit Step 0 sequence template (or campaign default template if no Step 0 row).
+ *     * Never uses isFallback, keyword vertical routing, partner/institute swaps, or rotation.
+ * - For sequenceStep === 0 in RULE_BASED mode (legacy campaigns with rules.length > 0):
+ *     * Delegates to deterministic selectTemplateForRecipient() to preserve legacy behavior.
+ * - Throws explicitly when a referenced step or template is missing (never silently falls back).
+ */
+export function resolveCampaignTemplateForStep(input: ResolveCampaignTemplateInput): ResolvedTemplateResult {
+  const sequenceStep = input.sequenceStep ?? 0;
+  const rules = input.rules ?? [];
+  const mode = input.mode ?? detectCampaignAssignmentMode(rules);
+  const sequenceSteps = input.sequenceSteps ?? [];
+
+  // Build authoritative template lookup map covering eligibleTemplates, defaultTemplate, and sequenceSteps
+  const templateMap = new Map<string, EligibleTemplate>();
+  for (const t of input.eligibleTemplates) {
+    templateMap.set(t.id, t);
+  }
+  if (input.defaultTemplate) {
+    templateMap.set(input.defaultTemplate.id, input.defaultTemplate);
+  }
+  for (const st of sequenceSteps) {
+    if (st.template) {
+      templateMap.set(st.template.id, st.template);
+    }
+  }
+
+  // Follow-ups (Step N >= 1): strictly use configured sequence step template
+  if (sequenceStep > 0) {
+    const stepEntry = sequenceSteps.find((s) => s.stepIndex === sequenceStep);
+    if (!stepEntry) {
+      throw new Error(`Missing sequence step configuration for Step ${sequenceStep}.`);
+    }
+    const stepTemplate = stepEntry.template ?? templateMap.get(stepEntry.templateId);
+    if (!stepTemplate) {
+      throw new Error(`Missing template '${stepEntry.templateId}' for sequence Step ${sequenceStep}.`);
+    }
+    return {
+      templateId: stepTemplate.id,
+      templateName: stepTemplate.name,
+      templateVersion: stepTemplate.version,
+      template: stepTemplate,
+      sequenceStep,
+      mode,
+      assignmentSource: "SEQUENCE",
+      ruleId: null,
+      rulePriority: null,
+      explanation: `Follow-up Step ${sequenceStep} sequence template: '${stepTemplate.name}' (v${stepTemplate.version})`,
+    };
+  }
+
+  // Explicit recipient override (intentional exception) — validate against campaign template set
+  if (input.recipient && input.overrides) {
+    const override =
+      input.overrides instanceof Map
+        ? input.overrides.get(input.recipient.id)
+        : input.overrides[input.recipient.id];
+    if (override) {
+      const overriddenTemplate = templateMap.get(override.templateId);
+      if (!overriddenTemplate) {
+        throw new Error(
+          `Recipient override for '${input.recipient.email}' references template '${override.templateId}' which is not part of this campaign.`
+        );
+      }
+      const reasonDetail = override.reason ? `: ${override.reason}` : "";
+      return {
+        templateId: overriddenTemplate.id,
+        templateName: overriddenTemplate.name,
+        templateVersion: overriddenTemplate.version,
+        template: overriddenTemplate,
+        sequenceStep: 0,
+        mode,
+        assignmentSource: "OVERRIDE",
+        ruleId: null,
+        rulePriority: null,
+        explanation: `Manual override${reasonDetail}`,
+      };
+    }
+  }
+
+  // Normal SEQUENCE_ONLY mode (default): explicit Step 0 or campaign main template
+  if (mode === "SEQUENCE_ONLY") {
+    const step0 = sequenceSteps.find((s) => s.stepIndex === 0);
+    if (step0) {
+      const step0Template = step0.template ?? templateMap.get(step0.templateId);
+      if (!step0Template) {
+        throw new Error(`Missing template '${step0.templateId}' for sequence Step 0.`);
+      }
+      return {
+        templateId: step0Template.id,
+        templateName: step0Template.name,
+        templateVersion: step0Template.version,
+        template: step0Template,
+        sequenceStep: 0,
+        mode,
+        assignmentSource: "SEQUENCE",
+        ruleId: null,
+        rulePriority: null,
+        explanation: `Main template (Step 0): '${step0Template.name}' (v${step0Template.version})`,
+      };
+    }
+
+    const mainTemplate = input.defaultTemplate ?? templateMap.get(input.defaultTemplateId);
+    if (!mainTemplate) {
+      throw new Error(`Missing main template '${input.defaultTemplateId}' for this campaign.`);
+    }
+    return {
+      templateId: mainTemplate.id,
+      templateName: mainTemplate.name,
+      templateVersion: mainTemplate.version,
+      template: mainTemplate,
+      sequenceStep: 0,
+      mode,
+      assignmentSource: "SEQUENCE",
+      ruleId: null,
+      rulePriority: null,
+      explanation: `Main template: '${mainTemplate.name}' (v${mainTemplate.version})`,
+    };
+  }
+
+  // Legacy RULE_BASED mode (campaigns with explicit rules.length > 0)
+  const recipientForEval: RecipientProfile = input.recipient ?? {
+    id: "__campaign_default__",
+    email: "preview@example.com",
+  };
+  const selection = selectTemplateForRecipient(recipientForEval, {
+    templates: input.eligibleTemplates,
+    rules,
+    overrides: input.overrides,
+    defaultTemplateId: input.defaultTemplateId,
+    allowVerticalRouting: true,
+  });
+
+  return {
+    templateId: selection.templateId,
+    templateName: selection.templateName,
+    templateVersion: selection.template.version,
+    template: selection.template,
+    sequenceStep: 0,
+    mode,
+    assignmentSource: selection.assignmentSource,
+    ruleId: selection.ruleId,
+    rulePriority: selection.rulePriority,
+    explanation: selection.explanation,
+  };
 }

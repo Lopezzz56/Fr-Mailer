@@ -79,35 +79,69 @@ export function ReviewPanel({ review, fromLine, mailboxId, campaignId }: { revie
           </div>
         )}
 
-        {/* Template distribution breakdown */}
-        {review.templateBreakdown && review.templateBreakdown.length > 0 && (
+        {/* Campaign sequence (normal sequence-only mode) OR rule-based recipient assignment (legacy rule mode) */}
+        {review.assignmentMode !== "RULE_BASED" && review.sequenceSummary && review.sequenceSummary.length > 0 ? (
           <div className="mt-5 rounded-lg border border-line bg-surface-muted/40 p-4">
             <div className="flex items-center justify-between gap-2 mb-3">
               <div className="flex items-center gap-2 text-[13px] font-medium text-ink">
-                <Split className="h-4 w-4 text-brand" />
-                <span>Template distribution {hasMultiTemplate ? `(${review.templateBreakdown.length} eligible templates)` : ""}</span>
+                <CheckCircle2 className="h-4 w-4 text-brand" />
+                <span>Campaign sequence ({plural(review.sequenceSummary.length, "step")})</span>
               </div>
+              <Badge tone="neutral">All eligible recipients follow this sequence</Badge>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {review.templateBreakdown.map((tb) => {
-                const pct = Math.round((tb.count / Math.max(1, review.ready)) * 100);
-                return (
-                  <div key={tb.templateId} className="flex flex-col justify-between rounded-md border border-line bg-surface p-3 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-ink truncate" title={tb.templateName}>
-                        {tb.templateName}
-                        {tb.isFallback && " (Fallback)"}
-                      </span>
-                      <Badge tone="info">{pct}%</Badge>
-                    </div>
-                    <div className="mt-2 flex items-center justify-between text-ink-subtle">
-                      <span>{plural(tb.count, "recipient")}</span>
-                    </div>
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {review.sequenceSummary.map((step) => (
+                <div key={step.stepIndex} className="flex flex-col justify-between rounded-md border border-line bg-surface p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-ink truncate">
+                      {step.stepIndex === 0 ? "Main template (Step 0)" : `Follow-up ${step.stepIndex}`}
+                    </span>
+                    <Badge tone={step.stepIndex === 0 ? "brand" : "neutral"}>
+                      {step.stepIndex === 0
+                        ? "Day 0"
+                        : `+${step.delayDays} ${step.delayBusinessDaysOnly ? "bus." : "cal."} day${step.delayDays === 1 ? "" : "s"}`}
+                    </Badge>
                   </div>
-                );
-              })}
+                  <p className="mt-1.5 font-medium text-ink-muted truncate" title={step.templateName}>
+                    {step.templateName}
+                  </p>
+                </div>
+              ))}
             </div>
           </div>
+        ) : (
+          review.templateBreakdown && review.templateBreakdown.length > 0 && (
+            <div className="mt-5 rounded-lg border border-line bg-surface-muted/40 p-4">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-ink">
+                  <Split className="h-4 w-4 text-brand" />
+                  <span>
+                    Rule-based recipient assignment {hasMultiTemplate ? `(${review.templateBreakdown.length} templates)` : ""}
+                  </span>
+                </div>
+                <Badge tone="info">Legacy rule mode</Badge>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {review.templateBreakdown.map((tb) => {
+                  const pct = Math.round((tb.count / Math.max(1, review.ready)) * 100);
+                  return (
+                    <div key={tb.templateId} className="flex flex-col justify-between rounded-md border border-line bg-surface p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-ink truncate" title={tb.templateName}>
+                          {tb.templateName}
+                          {tb.isFallback && " (Fallback)"}
+                        </span>
+                        <Badge tone="info">{pct}%</Badge>
+                      </div>
+                      <div className="mt-2 flex items-center justify-between text-ink-subtle">
+                        <span>{plural(tb.count, "recipient")}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )
         )}
 
         <div className="mt-5 space-y-4">
@@ -170,8 +204,24 @@ export function ReviewPanel({ review, fromLine, mailboxId, campaignId }: { revie
               <span className="font-semibold text-ink">Selected template:</span>
               <span className="font-medium text-ink">{sample.templateName}</span>
               {sample.assignmentSource && (
-                <Badge tone={sample.assignmentSource === "OVERRIDE" ? "brand" : sample.assignmentSource === "RULE" ? "info" : "neutral"}>
-                  {sample.assignmentSource === "OVERRIDE" ? "Manual Override" : sample.assignmentSource === "RULE" ? "Targeting Rule" : "Fallback"}
+                <Badge
+                  tone={
+                    sample.assignmentSource === "OVERRIDE"
+                      ? "brand"
+                      : sample.assignmentSource === "RULE"
+                      ? "info"
+                      : sample.assignmentSource === "SEQUENCE"
+                      ? "success"
+                      : "neutral"
+                  }
+                >
+                  {sample.assignmentSource === "OVERRIDE"
+                    ? "Recipient Override"
+                    : sample.assignmentSource === "RULE"
+                    ? "Rule-based Assignment"
+                    : sample.assignmentSource === "SEQUENCE"
+                    ? "Main Sequence Template"
+                    : "Fallback"}
                 </Badge>
               )}
               {sample.assignmentReason && (

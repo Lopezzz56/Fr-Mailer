@@ -752,7 +752,7 @@ export interface ReviewRecipientSample {
   missingFields: string[];
   templateId: string;
   templateName: string;
-  assignmentSource: "OVERRIDE" | "RULE" | "FALLBACK";
+  assignmentSource: "SEQUENCE" | "OVERRIDE" | "RULE" | "FALLBACK";
   assignmentReason: string;
   attachments?: string[];
   isCustom?: boolean;
@@ -808,6 +808,17 @@ export interface CampaignReviewDto {
   sample: ReviewRecipientSample[];
   templateBreakdown: TemplateBreakdownItem[];
   rulesCount: number;
+  assignmentMode?: "SEQUENCE_ONLY" | "RULE_BASED";
+  sequenceSummary?: {
+    stepIndex: number;
+    label: string;
+    templateId: string;
+    templateName: string;
+    templateVersion: number;
+    delayDays: number;
+    delayBusinessDaysOnly: boolean;
+    purpose?: string;
+  }[];
   /** Fingerprint of the template content reviewed; approval must echo it back */
   contentHash: string;
 }
