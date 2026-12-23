@@ -1011,5 +1011,27 @@ describe("Multi-Mailbox Worker, Per-Mailbox Budgets & Vercel Wake-up Architectur
       expect(sendRow?.status).toBe("PENDING");
       expect(sendRow?.lastError).toMatch(/pre-send screening/i);
     });
+
+    it("11. claim-safe requeue: screening error does NOT overwrite a newer claim or UNKNOWN/SENT status", async () => {
+      const store = setupInMemoryStore(Date.now());
+      store.addMailbox("mb-a", "a@focusrealm.org", "Mailbox A");
+      store.addCampaign("camp-cs", "mb-a", { status: "SENDING", sendRatePerMinute: 10 });
+      store.addPendingSend("s-cs-1", "camp-cs", "target@hotel.com");
+
+      // Simulate another worker recovering/marking the send UNKNOWN while screening fails
+      vi.spyOn(prisma.conversation, "findMany").mockImplementationOnce((async () => {
+        const s = store.sends.find((x) => x.id === "s-cs-1");
+        if (s) s.status = "UNKNOWN";
+        throw new Error("DB connection lost during screening");
+      }) as any);
+
+      const worker = new SendWorker();
+      await worker.tick();
+
+      expect(store.sentMessages).toHaveLength(0);
+      const sendRow = store.sends.find((s) => s.id === "s-cs-1");
+      expect(sendRow?.status).toBe("UNKNOWN");
+      expect(sendRow?.attempts).toBe(1);
+    });
   });
 });

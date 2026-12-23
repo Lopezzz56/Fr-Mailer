@@ -185,4 +185,32 @@ describe("Stage 1 screening policy", () => {
     expect(canRoleOverrideScreeningBlock("FOUNDER_OFFICE")).toBe(true);
     expect(canRoleOverrideScreeningBlock("EMPLOYEE")).toBe(false);
   });
+
+  it("keeps ACTIVE_CONVERSATION as BLOCK even when meetingStatus is CANCELLED", () => {
+    const res = classifyScreening(
+      {
+        ...emptyEvidence(),
+        latestMeeting: {
+          conversationId: "cv1",
+          campaignId: "c1",
+          campaignName: "Demo",
+          status: "CANCELLED",
+          meetingAt: "2026-12-25T10:00:00Z",
+          meetingNotes: "Cancelled call",
+        },
+        activeConversation: {
+          conversationId: "cv1",
+          campaignId: "c1",
+          campaignName: "Demo",
+          status: "NEEDS_REPLY",
+          ownerId: "u2",
+          ownerName: "Bob",
+          lastMessageAt: "2026-12-20T00:00:00Z",
+        },
+      },
+      "CUSTOMER_OUTREACH"
+    );
+    expect(res.severity).toBe("BLOCK");
+    expect(res.category).toBe("ACTIVE_CONVERSATION");
+  });
 });

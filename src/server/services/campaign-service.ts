@@ -349,23 +349,35 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
   work.review.ready = work.ready.length;
   work.review.issueCount = work.review.missingFields.length + work.review.suppressed.length;
 
-  // Stage 1: Fold deterministic per-recipient digests (rendered content, attachments, purpose)
-  // into contentHash so any change to recipients, content, attachments, or purpose invalidates approval.
-  const perRecipientPairs = [...work.ready]
-    .sort((a, b) => a.email.toLowerCase().localeCompare(b.email.toLowerCase()))
-    .map((r) => [
-      r.email.toLowerCase(),
-      hashString(
+  // Stage 1: Fold deterministic per-recipient digests (BOTH ready AND skipped recipients,
+  // rendered content, attachments, purpose, and skip reasons) into contentHash.
+  const perRecipientPairs = [
+    ...work.ready.map((r) => ({
+      email: r.email.toLowerCase(),
+      digest: hashString(
         JSON.stringify({
+          status: "ready",
           email: r.email.toLowerCase(),
           subject: r.rendered.subject,
           html: r.rendered.html,
           text: r.rendered.text,
-          attachmentIds: r.attachments.map((a) => a.id).sort(),
+          attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
           purpose: campaign.outreachType,
         })
       ),
-    ]);
+    })),
+    ...work.skipped.map((s) => ({
+      email: s.email.toLowerCase(),
+      digest: hashString(
+        JSON.stringify({
+          status: "skipped",
+          email: s.email.toLowerCase(),
+          reason: s.reason,
+          purpose: campaign.outreachType,
+        })
+      ),
+    })),
+  ].sort((a, b) => a.email.localeCompare(b.email));
   work.review.contentHash = hashString(
     JSON.stringify({
       base: work.review.contentHash,
@@ -717,7 +729,44 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
 
       const work = await buildReview(id, tx);
       if (work.review.contentHash !== seen.contentHash || work.review.ready !== seen.ready) {
-        throw AppError.conflict("REVIEW_STALE", "The template or recipient list changed since you reviewed it. Review it again before approving.");
+        const previousDigests =
+          campaign.recipientDigests && typeof campaign.recipientDigests === "object" && !Array.isArray(campaign.recipientDigests)
+            ? (campaign.recipientDigests as Record<string, string>)
+            : {};
+        const currentDigests: Record<string, string> = {};
+        for (const r of work.ready) {
+          currentDigests[r.email.toLowerCase()] = hashString(
+            JSON.stringify({
+              status: "ready",
+              email: r.email.toLowerCase(),
+              subject: r.rendered.subject,
+              html: r.rendered.html,
+              text: r.rendered.text,
+              attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
+              purpose: campaign.outreachType,
+            })
+          );
+        }
+        for (const s of work.skipped) {
+          currentDigests[s.email.toLowerCase()] = hashString(
+            JSON.stringify({
+              status: "skipped",
+              email: s.email.toLowerCase(),
+              reason: s.reason,
+              purpose: campaign.outreachType,
+            })
+          );
+        }
+        const addedEmails = Object.keys(currentDigests).filter((e) => !(e in previousDigests));
+        const removedEmails = Object.keys(previousDigests).filter((e) => !(e in currentDigests));
+        const changedEmails = Object.keys(currentDigests).filter(
+          (e) => e in previousDigests && previousDigests[e] !== currentDigests[e]
+        );
+        throw AppError.conflict(
+          "REVIEW_STALE",
+          "The template, recipients, attachments, purpose, or screening state changed since you reviewed it. Review it again before approving.",
+          { changedEmails, addedEmails, removedEmails }
+        );
       }
       if (work.review.templateErrors.length || work.review.ready === 0) {
         throw AppError.badRequest("NOT_READY", "This campaign has no recipients ready to receive it.");
@@ -725,7 +774,12 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
 
       // Stage 1: Acquire deterministic per-email PostgreSQL advisory locks inside the approval transaction
       // so concurrent approvals targeting the same email serialize cleanly.
-      const lockEmails = [...new Set(work.ready.map((r) => r.email.toLowerCase()))].sort();
+      const lockEmails = [
+        ...new Set([
+          ...work.ready.map((r) => r.email.toLowerCase()),
+          ...work.skipped.map((s) => s.email.toLowerCase()),
+        ]),
+      ].sort();
       for (const em of lockEmails) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${em}))`;
       }
@@ -733,25 +787,43 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
       // Recompute org-wide screening inside the transaction after acquiring locks
       const screening = await screenCampaignRecipients(id, tx);
       const screeningByEmail = new Map(screening.rows.map((r) => [r.email.toLowerCase(), r]));
+      const missingScreeningReady: string[] = [];
       const blockedReady: string[] = [];
       const staleAckReady: string[] = [];
+      const unackedWarnReady: string[] = [];
       const approvedReady = [];
       const screeningSkipped: Array<{ contactId: string; email: string; reason: string; templateId?: string; templateVersion?: number; assignmentReason?: string }> = [];
       const recipientDigests: Record<string, string> = {};
 
+      for (const s of work.skipped) {
+        const sr = screeningByEmail.get(s.email.toLowerCase());
+        recipientDigests[s.email.toLowerCase()] = hashString(
+          JSON.stringify({
+            status: "skipped",
+            email: s.email.toLowerCase(),
+            reason: s.reason,
+            category: sr?.category ?? null,
+            evidenceHash: sr?.evidenceHash ?? null,
+            purpose: screening.campaignPurpose,
+          })
+        );
+      }
+
       for (const r of work.ready) {
         const sr = screeningByEmail.get(r.email.toLowerCase());
+        // Fail closed: missing screening row must NEVER silently become an approved recipient
         if (!sr) {
-          approvedReady.push(r);
+          missingScreeningReady.push(r.email);
           continue;
         }
         recipientDigests[r.email.toLowerCase()] = hashString(
           JSON.stringify({
+            status: "ready",
             email: r.email.toLowerCase(),
             subject: r.rendered.subject,
             html: r.rendered.html,
             text: r.rendered.text,
-            attachmentIds: r.attachments.map((a) => a.id).sort(),
+            attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
             purpose: screening.campaignPurpose,
             decision: sr.effectiveDecision,
             category: sr.category,
@@ -778,17 +850,30 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           staleAckReady.push(r.email);
           continue;
         }
+        if (sr.requiresAcknowledgement) {
+          unackedWarnReady.push(r.email);
+          continue;
+        }
         approvedReady.push(r);
       }
 
-      if (blockedReady.length > 0 || staleAckReady.length > 0) {
+      if (missingScreeningReady.length > 0) {
+        throw AppError.conflict(
+          "SCREENING_MISSING",
+          `Approval halted: missing screening record for ${missingScreeningReady.length} recipient(s). Re-screen the campaign and try again.`,
+          { missingEmails: missingScreeningReady }
+        );
+      }
+
+      if (blockedReady.length > 0 || staleAckReady.length > 0 || unackedWarnReady.length > 0) {
         const parts: string[] = [];
         if (blockedReady.length) parts.push(`${blockedReady.length} blocked recipient(s) require Founder/Founder Office override`);
         if (staleAckReady.length) parts.push(`${staleAckReady.length} recipient(s) have stale acknowledgements requiring re-review`);
+        if (unackedWarnReady.length) parts.push(`${unackedWarnReady.length} warning recipient(s) require explicit acknowledgement`);
         throw AppError.conflict(
           "SCREENING_BLOCKED",
           `Approval halted by recipient screening: ${parts.join("; ")}.`,
-          { blockedEmails: blockedReady, staleEmails: staleAckReady }
+          { blockedEmails: blockedReady, staleEmails: staleAckReady, unacknowledgedEmails: unackedWarnReady }
         );
       }
       if (approvedReady.length === 0) {

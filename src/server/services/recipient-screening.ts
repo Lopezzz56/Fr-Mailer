@@ -621,7 +621,7 @@ export async function applyScreeningDecisions(
  * Re-screens all DRAFT / PENDING_APPROVAL campaigns attached to a ContactList
  * whenever list membership changes.
  */
-export async function rescreenCampaignsForList(contactListId: string): Promise<void> {
+export async function rescreenCampaignsForList(contactListId: string): Promise<{ screened: number; failedCampaignIds: string[] }> {
   const campaigns = await prisma.campaign.findMany({
     where: {
       contactListId,
@@ -629,9 +629,29 @@ export async function rescreenCampaignsForList(contactListId: string): Promise<v
     },
     select: { id: true },
   });
+  let screened = 0;
+  const failedCampaignIds: string[] = [];
   for (const c of campaigns) {
-    await screenCampaignRecipients(c.id).catch(() => undefined);
+    try {
+      await screenCampaignRecipients(c.id);
+      screened++;
+    } catch (err) {
+      failedCampaignIds.push(c.id);
+      console.error(
+        "[screening] rescreenCampaignsForList failed",
+        JSON.stringify({ contactListId, campaignId: c.id, error: err instanceof Error ? err.message : String(err) })
+      );
+    }
   }
+  if (failedCampaignIds.length > 0) {
+    throw new AppError(
+      "SCREENING_REFRESH_FAILED",
+      `Failed to refresh recipient screening for ${failedCampaignIds.length} campaign(s). Please re-screen manually before approving.`,
+      500,
+      { contactListId, failedCampaignIds }
+    );
+  }
+  return { screened, failedCampaignIds };
 }
 
 /**

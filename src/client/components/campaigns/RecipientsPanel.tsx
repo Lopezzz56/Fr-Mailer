@@ -64,6 +64,23 @@ type ConversationFilterKey = "all" | ConversationStatus;
 
 const EVENT_LABELS: Record<string, string> = { HARD_BOUNCE: "Bounced", SOFT_BOUNCE: "Delivery delayed", REPLY: "Replied", UNSUBSCRIBE: "Unsubscribed" };
 
+/** Formats a UTC ISO timestamp as a local `datetime-local` input value (YYYY-MM-DDTHH:mm). */
+function toLocalDateTimeInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Parses a local `datetime-local` value back to a UTC ISO string. */
+function fromLocalDateTimeInput(localVal: string): string | null {
+  const trimmed = localVal.trim();
+  if (!trimmed) return null;
+  const d = new Date(trimmed);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
 function ConversationReplyWorkspace({
   campaignId,
   recipientEmail,
@@ -106,7 +123,7 @@ function ConversationReplyWorkspace({
         conv.meetingStatus ??
         (conv.status === "MEETING_SCHEDULED" || Boolean(conv.meetingAt) ? "BOOKED" : "");
       setMeetingStatus(inferredStatus);
-      setMeetingAtInput(conv.meetingAt ? new Date(conv.meetingAt).toISOString().slice(0, 16) : "");
+      setMeetingAtInput(toLocalDateTimeInput(conv.meetingAt));
       setMeetingNotes(conv.meetingNotes || "");
     }
   }, [conv?.id, conv?.status, conv?.meetingStatus, conv?.meetingNotes, conv?.meetingAt]);
@@ -256,6 +273,9 @@ function ConversationReplyWorkspace({
                 value={meetingNotes}
                 onChange={(e) => setMeetingNotes(e.target.value)}
               />
+              <p className="mt-1 text-[11px] text-ink-subtle">
+                Cancelling a meeting clears the meeting block only — close the conversation separately if the thread is finished.
+              </p>
             </div>
 
             <div className="flex justify-end pt-1">
@@ -267,7 +287,7 @@ function ConversationReplyWorkspace({
                   updateConv.mutate({
                     status: (status as ConversationStatus) || undefined,
                     meetingStatus: meetingStatus || null,
-                    meetingAt: meetingAtInput ? new Date(meetingAtInput).toISOString() : null,
+                    meetingAt: fromLocalDateTimeInput(meetingAtInput),
                     meetingNotes: meetingNotes.trim() || null,
                   })
                 }

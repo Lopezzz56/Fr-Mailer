@@ -202,6 +202,9 @@ router.post(
       newListName: config.newListName,
       userId: req.user!.id,
     });
+    if (result.list?.id) {
+      await rescreenCampaignsForList(result.list.id);
+    }
     await audit(req, {
       action: "contacts.import",
       entityType: "ImportBatch",
@@ -329,13 +332,7 @@ router.post(
             update: {},
           });
         }
-        await Promise.all(
-          listIds.map((contactListId) =>
-            rescreenCampaignsForList(contactListId).catch((err) => {
-              console.error("[screening] rescreen on contact list attach failed:", contactListId, err instanceof Error ? err.message : err);
-            })
-          )
-        );
+        await Promise.all(listIds.map((contactListId) => rescreenCampaignsForList(contactListId)));
       }
       const updated = await prisma.contact.findUnique({ where: { id: existing.id }, include: contactInclude });
       ok(res, (await toContactDtos([updated!], req.user!.id))[0], 200);
@@ -352,13 +349,7 @@ router.post(
     });
     enqueueContactVerification([contact]);
     if (listIds.length > 0) {
-      await Promise.all(
-        listIds.map((contactListId) =>
-          rescreenCampaignsForList(contactListId).catch((err) => {
-            console.error("[screening] rescreen on contact create failed:", contactListId, err instanceof Error ? err.message : err);
-          })
-        )
-      );
+      await Promise.all(listIds.map((contactListId) => rescreenCampaignsForList(contactListId)));
     }
     invalidateContactsCache();
     await audit(req, { action: "contact.create", entityType: "Contact", entityId: contact.id, metadata: { email: contact.email } });
@@ -512,7 +503,16 @@ router.post(
   requirePermission("contacts.manage"),
   asyncHandler(async (req, res) => {
     const { ids } = z.object({ ids: z.array(IdSchema).min(1).max(1000) }).parse(req.body);
+    const memberships = await prisma.listMembership.findMany({
+      where: { contactId: { in: ids } },
+      select: { contactListId: true },
+      distinct: ["contactListId"],
+    });
+    const affectedListIds = memberships.map((m) => m.contactListId);
     const { count } = await prisma.contact.deleteMany({ where: { id: { in: ids } } });
+    if (affectedListIds.length > 0) {
+      await Promise.all(affectedListIds.map((listId) => rescreenCampaignsForList(listId)));
+    }
     await audit(req, { action: "contacts.delete", entityType: "Contact", metadata: { count } });
     ok(res, { deleted: count });
   })
