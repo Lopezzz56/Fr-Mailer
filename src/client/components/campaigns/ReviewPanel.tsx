@@ -10,6 +10,7 @@ import { Badge } from "../ui/Badge";
 import { Callout } from "../ui/Feedback";
 import { SelectField } from "../ui/Field";
 import { EmailPreview } from "../email/EmailPreview";
+import { RecipientScreeningPanel } from "./RecipientScreeningPanel";
 
 function IssueList<T extends { email: string }>({ title, items, render }: { title: string; items: T[]; render: (item: T) => string }) {
   const [expanded, setExpanded] = useState(false);
@@ -35,7 +36,7 @@ function IssueList<T extends { email: string }>({ title, items, render }: { titl
   );
 }
 
-export function ReviewPanel({ review, fromLine, mailboxId }: { review: CampaignReviewDto; fromLine: string; mailboxId?: string | null }) {
+export function ReviewPanel({ review, fromLine, mailboxId, campaignId }: { review: CampaignReviewDto; fromLine: string; mailboxId?: string | null; campaignId?: string }) {
   const [sampleIndex, setSampleIndex] = useState(0);
   const sample = review.sample[sampleIndex] ?? review.sample[0];
   const skipped = review.total - review.ready;
@@ -56,6 +57,7 @@ export function ReviewPanel({ review, fromLine, mailboxId }: { review: CampaignR
 
   return (
     <div className="space-y-6">
+      {campaignId && <RecipientScreeningPanel campaignId={campaignId} />}
       <Panel title="Recipients" description="Checked against the current template and list. This updates until the campaign is approved.">
         <div className="grid grid-cols-2 gap-5 sm:grid-cols-4">
           <Stat label="In the list" value={num(review.total)} />

@@ -22,6 +22,7 @@ import { unsubscribeHeaders, unsubscribeUrl, withFooter } from "./unsubscribe.js
 
 import { selectTemplateForRecipient, type EligibleTemplate, type SelectionRule } from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
+import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
   DEFAULT_ALLOWED_DAYS,
@@ -136,9 +137,28 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       ];
 
   const templateErrors: string[] = [];
+  const validatedTemplateIds = new Set<string>();
   for (const t of eligibleTemplates) {
+    validatedTemplateIds.add(t.id);
     const errs = validateTemplate({ subject: t.subject, bodyHtml: t.bodyHtml, bodyText: t.bodyText });
     for (const e of errs) templateErrors.push(`[${t.name}] ${e}`);
+  }
+  // Stage B safeguard: validate EVERY configured sequenceSteps[0..N] template mapping,
+  // even if a step's template is not listed in campaign_templates.
+  for (const st of campaign.sequenceSteps) {
+    if (!st.template) {
+      templateErrors.push(`[Step ${st.stepIndex}] Missing template mapping for sequence step ${st.stepIndex}.`);
+      continue;
+    }
+    if (!validatedTemplateIds.has(st.template.id)) {
+      validatedTemplateIds.add(st.template.id);
+      const errs = validateTemplate({
+        subject: st.template.subject,
+        bodyHtml: st.template.bodyHtml,
+        bodyText: st.template.bodyText,
+      });
+      for (const e of errs) templateErrors.push(`[Step ${st.stepIndex}: ${st.template.name}] ${e}`);
+    }
   }
 
   const rules: SelectionRule[] = campaign.rules.map((r) => ({
@@ -185,15 +205,40 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     enqueueContactVerification(staleOrUnverified);
   }
 
+  // When an explicit Step 0 sequence mapping exists and no targeting rules are configured,
+  // use the Step 0 template as the default/fallback for Step 0 sends instead of an unrelated
+  // template marked isFallback in campaign_templates (prevents sending a later follow-up as Step 0).
+  const step0 = campaign.sequenceSteps.find((s) => s.stepIndex === 0);
+  const useExplicitStep0 = Boolean(step0 && rules.length === 0);
+  const effectiveEligibleTemplates: EligibleTemplate[] = useExplicitStep0 && step0
+    ? [
+        ...eligibleTemplates.map((t) => ({ ...t, isFallback: t.id === step0.templateId })),
+        ...(eligibleTemplates.some((t) => t.id === step0.templateId)
+          ? []
+          : [
+              {
+                id: step0.template.id,
+                name: step0.template.name,
+                subject: step0.template.subject,
+                bodyHtml: step0.template.bodyHtml,
+                bodyText: step0.template.bodyText,
+                version: step0.template.version,
+                attachments: storedAttachments(step0.template.attachments),
+                isFallback: true,
+              },
+            ]),
+      ]
+    : eligibleTemplates;
+
   const selectionContext = {
-    templates: eligibleTemplates,
+    templates: effectiveEligibleTemplates,
     rules,
     overrides: overridesMap,
-    defaultTemplateId: campaign.templateId,
+    defaultTemplateId: useExplicitStep0 && step0 ? step0.templateId : campaign.templateId,
   };
 
   const countsByTemplate = new Map<string, number>();
-  for (const t of eligibleTemplates) countsByTemplate.set(t.id, 0);
+  for (const t of effectiveEligibleTemplates) countsByTemplate.set(t.id, 0);
 
   const work: ReviewWork = {
     review: {
@@ -347,6 +392,43 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
 
   work.review.ready = work.ready.length;
   work.review.issueCount = work.review.missingFields.length + work.review.suppressed.length;
+
+  // Stage 1: Fold deterministic per-recipient digests (BOTH ready AND skipped recipients,
+  // rendered content, attachments, purpose, and skip reasons) into contentHash.
+  const perRecipientPairs = [
+    ...work.ready.map((r) => ({
+      email: r.email.toLowerCase(),
+      digest: hashString(
+        JSON.stringify({
+          status: "ready",
+          email: r.email.toLowerCase(),
+          subject: r.rendered.subject,
+          html: r.rendered.html,
+          text: r.rendered.text,
+          attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
+          purpose: campaign.outreachType,
+        })
+      ),
+    })),
+    ...work.skipped.map((s) => ({
+      email: s.email.toLowerCase(),
+      digest: hashString(
+        JSON.stringify({
+          status: "skipped",
+          email: s.email.toLowerCase(),
+          reason: s.reason,
+          purpose: campaign.outreachType,
+        })
+      ),
+    })),
+  ].sort((a, b) => a.email.localeCompare(b.email));
+  work.review.contentHash = hashString(
+    JSON.stringify({
+      base: work.review.contentHash,
+      purpose: campaign.outreachType,
+      recipients: perRecipientPairs,
+    })
+  );
   work.review.templateBreakdown = eligibleTemplates.map((t) => ({
     templateId: t.id,
     templateName: t.name,
@@ -691,10 +773,155 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
 
       const work = await buildReview(id, tx);
       if (work.review.contentHash !== seen.contentHash || work.review.ready !== seen.ready) {
-        throw AppError.conflict("REVIEW_STALE", "The template or recipient list changed since you reviewed it. Review it again before approving.");
+        const previousDigests =
+          campaign.recipientDigests && typeof campaign.recipientDigests === "object" && !Array.isArray(campaign.recipientDigests)
+            ? (campaign.recipientDigests as Record<string, string>)
+            : {};
+        const currentDigests: Record<string, string> = {};
+        for (const r of work.ready) {
+          currentDigests[r.email.toLowerCase()] = hashString(
+            JSON.stringify({
+              status: "ready",
+              email: r.email.toLowerCase(),
+              subject: r.rendered.subject,
+              html: r.rendered.html,
+              text: r.rendered.text,
+              attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
+              purpose: campaign.outreachType,
+            })
+          );
+        }
+        for (const s of work.skipped) {
+          currentDigests[s.email.toLowerCase()] = hashString(
+            JSON.stringify({
+              status: "skipped",
+              email: s.email.toLowerCase(),
+              reason: s.reason,
+              purpose: campaign.outreachType,
+            })
+          );
+        }
+        const addedEmails = Object.keys(currentDigests).filter((e) => !(e in previousDigests));
+        const removedEmails = Object.keys(previousDigests).filter((e) => !(e in currentDigests));
+        const changedEmails = Object.keys(currentDigests).filter(
+          (e) => e in previousDigests && previousDigests[e] !== currentDigests[e]
+        );
+        throw AppError.conflict(
+          "REVIEW_STALE",
+          "The template, recipients, attachments, purpose, or screening state changed since you reviewed it. Review it again before approving.",
+          { changedEmails, addedEmails, removedEmails }
+        );
       }
       if (work.review.templateErrors.length || work.review.ready === 0) {
         throw AppError.badRequest("NOT_READY", "This campaign has no recipients ready to receive it.");
+      }
+
+      // Stage 1: Acquire deterministic per-email PostgreSQL advisory locks inside the approval transaction
+      // so concurrent approvals targeting the same email serialize cleanly.
+      const lockEmails = [
+        ...new Set([
+          ...work.ready.map((r) => r.email.toLowerCase()),
+          ...work.skipped.map((s) => s.email.toLowerCase()),
+        ]),
+      ].sort();
+      for (const em of lockEmails) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${em}))`;
+      }
+
+      // Recompute org-wide screening inside the transaction after acquiring locks
+      const screening = await screenCampaignRecipients(id, tx);
+      const screeningByEmail = new Map(screening.rows.map((r) => [r.email.toLowerCase(), r]));
+      const missingScreeningReady: string[] = [];
+      const blockedReady: string[] = [];
+      const staleAckReady: string[] = [];
+      const unackedWarnReady: string[] = [];
+      const approvedReady = [];
+      const screeningSkipped: Array<{ contactId: string; email: string; reason: string; templateId?: string; templateVersion?: number; assignmentReason?: string }> = [];
+      const recipientDigests: Record<string, string> = {};
+
+      for (const s of work.skipped) {
+        const sr = screeningByEmail.get(s.email.toLowerCase());
+        recipientDigests[s.email.toLowerCase()] = hashString(
+          JSON.stringify({
+            status: "skipped",
+            email: s.email.toLowerCase(),
+            reason: s.reason,
+            category: sr?.category ?? null,
+            evidenceHash: sr?.evidenceHash ?? null,
+            purpose: screening.campaignPurpose,
+          })
+        );
+      }
+
+      for (const r of work.ready) {
+        const sr = screeningByEmail.get(r.email.toLowerCase());
+        // Fail closed: missing screening row must NEVER silently become an approved recipient
+        if (!sr) {
+          missingScreeningReady.push(r.email);
+          continue;
+        }
+        recipientDigests[r.email.toLowerCase()] = hashString(
+          JSON.stringify({
+            status: "ready",
+            email: r.email.toLowerCase(),
+            subject: r.rendered.subject,
+            html: r.rendered.html,
+            text: r.rendered.text,
+            attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
+            purpose: screening.campaignPurpose,
+            decision: sr.effectiveDecision,
+            category: sr.category,
+            evidenceHash: sr.evidenceHash,
+            reason: sr.decisionReason ?? null,
+          })
+        );
+        if (sr.hardBlocked || sr.effectiveDecision === "EXCLUDE") {
+          screeningSkipped.push({
+            contactId: r.contactId,
+            email: r.email,
+            reason: `Screening (${sr.category}): ${sr.reason}`,
+            templateId: r.templateId,
+            templateVersion: r.templateVersion,
+            assignmentReason: r.assignmentReason,
+          });
+          continue;
+        }
+        if (sr.requiresOverride) {
+          blockedReady.push(r.email);
+          continue;
+        }
+        if (sr.stale) {
+          staleAckReady.push(r.email);
+          continue;
+        }
+        if (sr.requiresAcknowledgement) {
+          unackedWarnReady.push(r.email);
+          continue;
+        }
+        approvedReady.push(r);
+      }
+
+      if (missingScreeningReady.length > 0) {
+        throw AppError.conflict(
+          "SCREENING_MISSING",
+          `Approval halted: missing screening record for ${missingScreeningReady.length} recipient(s). Re-screen the campaign and try again.`,
+          { missingEmails: missingScreeningReady }
+        );
+      }
+
+      if (blockedReady.length > 0 || staleAckReady.length > 0 || unackedWarnReady.length > 0) {
+        const parts: string[] = [];
+        if (blockedReady.length) parts.push(`${blockedReady.length} blocked recipient(s) require Founder/Founder Office override`);
+        if (staleAckReady.length) parts.push(`${staleAckReady.length} recipient(s) have stale acknowledgements requiring re-review`);
+        if (unackedWarnReady.length) parts.push(`${unackedWarnReady.length} warning recipient(s) require explicit acknowledgement`);
+        throw AppError.conflict(
+          "SCREENING_BLOCKED",
+          `Approval halted by recipient screening: ${parts.join("; ")}.`,
+          { blockedEmails: blockedReady, staleEmails: staleAckReady, unacknowledgedEmails: unackedWarnReady }
+        );
+      }
+      if (approvedReady.length === 0) {
+        throw AppError.badRequest("NOT_READY", "All recipients were excluded by screening or validation.");
       }
 
       await transition(
@@ -710,11 +937,12 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           bodyHtml: campaign.template.bodyHtml,
           bodyText: campaign.template.bodyText,
           contentHash: work.review.contentHash,
+          recipientDigests: recipientDigests as unknown as Prisma.InputJsonValue,
         },
         "This campaign isn't waiting for approval."
       );
 
-      const rows: Prisma.SendCreateManyInput[] = work.ready.map((r) => {
+      const rows: Prisma.SendCreateManyInput[] = approvedReady.map((r) => {
         const sendId = crypto.randomUUID();
         const content = withFooter(r.rendered.html, r.rendered.text, unsubscribeUrl(sendId), campaign.fromName);
         return {
@@ -744,7 +972,7 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           attachments: r.attachments,
         };
       });
-      for (const s of work.skipped) {
+      for (const s of [...work.skipped, ...screeningSkipped]) {
         const sendId = crypto.randomUUID();
         rows.push({
           id: sendId,

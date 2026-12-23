@@ -899,6 +899,9 @@ export interface CampaignAnalyticsSummaryDto {
   campaignName: string;
   totalRecipients: number;
   totalSends?: number;
+  activeSends?: number;
+  pendingSends?: number;
+  cancelledSends?: number;
   uniqueReachedCount?: number;
   totalInboundMessages?: number;
   attemptedSends: number;
@@ -1619,6 +1622,7 @@ export interface ConversationDto {
   nextAction: string | null;
   nextActionDueAt: string | null;
   meetingAt: string | null;
+  meetingStatus?: "BOOKED" | "HELD" | "CANCELLED" | null;
   meetingNotes: string | null;
   outcome: string | null;
   lastMessageAt: string;

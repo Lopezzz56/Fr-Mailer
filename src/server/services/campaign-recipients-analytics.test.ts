@@ -235,4 +235,37 @@ describe("Campaign Recipients Aggregation & Recipient-Oriented Analytics", () =>
     expect(fiveRow.stepsTotal).toBe(5);
     expect(fiveRow.timeline).toHaveLength(5);
   });
+
+  it("excludes CANCELLED and SKIPPED rows from attemptedSends, pendingSends, and activeSends", async () => {
+    const sends = [
+      makeSend({ id: "s1", email: "a@h.com", stepIndex: 0, status: "SENT", attempts: 1 }),
+      makeSend({ id: "s2", email: "a@h.com", stepIndex: 1, status: "CANCELLED", attempts: 0, sentAt: null }),
+      makeSend({ id: "s3", email: "b@h.com", stepIndex: 0, status: "FAILED", attempts: 1, sentAt: null }),
+      makeSend({ id: "s4", email: "c@h.com", stepIndex: 0, status: "CANCELLED", attempts: 0, sentAt: null }),
+      makeSend({ id: "s5", email: "d@h.com", stepIndex: 0, status: "SKIPPED", attempts: 0, sentAt: null }),
+      makeSend({ id: "s6", email: "e@h.com", stepIndex: 0, status: "PENDING", attempts: 0, sentAt: null }),
+    ];
+
+    vi.spyOn(prisma.campaign, "findUnique").mockResolvedValue({
+      id: "camp-cancel",
+      name: "Cancel Test",
+      templateId: "tpl-1",
+      template: { id: "tpl-1", name: "Intro", version: 1 },
+      campaignTemplates: [],
+      sequenceSteps: [{ stepIndex: 0, purpose: "Initial" }, { stepIndex: 1, purpose: "Follow-up 1" }],
+    } as any);
+    vi.spyOn(prisma.send, "findMany").mockResolvedValue(sends as any);
+    vi.spyOn(prisma.conversation, "findMany").mockResolvedValue([] as any);
+    vi.spyOn(prisma.campaignRecipientState, "findMany").mockResolvedValue([] as any);
+    vi.spyOn(prisma.conversationMessage, "count").mockResolvedValue(0);
+
+    const analytics = await getCampaignAnalytics("camp-cancel");
+    expect(analytics.totalRecipients).toBe(5);
+    expect(analytics.totalSends).toBe(6);
+    expect(analytics.cancelledSends).toBe(2);
+    expect(analytics.pendingSends).toBe(1);
+    expect(analytics.activeSends).toBe(3); // SENT + FAILED + PENDING (excludes 2 CANCELLED + 1 SKIPPED)
+    expect(analytics.attemptedSends).toBe(2); // ONLY SENT + FAILED (excludes CANCELLED, SKIPPED, unattempted PENDING)
+    expect(analytics.providerAcceptedCount).toBe(1);
+  });
 });

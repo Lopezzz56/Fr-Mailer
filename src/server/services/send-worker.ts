@@ -16,6 +16,7 @@ import { getTransport } from "./mailer.js";
 import { classifySmtpError } from "./smtp-outcome.js";
 import { unsubscribeHeaders, unsubscribeUrl } from "./unsubscribe.js";
 import { pauseCampaign } from "./campaign-service.js";
+import { checkPreSendScreening } from "./recipient-screening.js";
 import { isInboxMonitoringSafe } from "./inbox-monitor.js";
 import { onStepSent } from "./sequence-service.js";
 import {
@@ -46,6 +47,8 @@ interface ClaimedSend {
   inReplyToId: string | null;
   attachments: unknown;
   sentByUserId?: string | null;
+  claimedAt?: Date | null;
+  attempts?: number;
 }
 
 export interface MailboxIdentity {
@@ -554,7 +557,7 @@ async function claimNext(campaignId: string): Promise<ClaimedSend | null> {
         ORDER BY "stepIndex" ASC, "scheduledFor" ASC NULLS FIRST, "createdAt" ASC, id
         LIMIT 1
         FOR UPDATE SKIP LOCKED)
-    RETURNING id, "campaignId", email, subject, html, text, "messageId", "stepIndex", "inReplyToId", attachments, "sentByUserId"`;
+    RETURNING id, "campaignId", email, subject, html, text, "messageId", "stepIndex", "inReplyToId", attachments, "sentByUserId", "claimedAt", attempts`;
   return rows[0] ?? null;
 }
 
@@ -772,6 +775,74 @@ export async function sendOneDetailed(campaign: {
   }
   const mailbox = authority.mailbox;
   const senderSnapshot = authority.snapshot;
+
+  // Stage 1 pre-send safety guard (after atomic claim, BEFORE SMTP, no DB lock held across SMTP)
+  // Excludes current campaign; blocks hard-blocks always and blocks unless a valid non-stale override exists.
+  // Fail-SAFE: if screening fails due to a DB/service error, defer cleanly to PENDING ONLY if we still own the claim.
+  let preSend: Awaited<ReturnType<typeof checkPreSendScreening>>;
+  try {
+    preSend = await checkPreSendScreening({
+      campaignId: campaign.id,
+      campaignOwnerId: campaign.createdById ?? null,
+      campaignPurpose: ((campaign as any).outreachType ?? "CUSTOMER_OUTREACH") as any,
+      email: send.email,
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error(
+      "[worker] pre-send screening error; deferring send without dispatching SMTP",
+      JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, error: errMsg })
+    );
+    const claimWhere: Prisma.SendWhereInput = {
+      id: send.id,
+      status: "CLAIMED",
+      ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
+      ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
+    };
+    const requeued = await prisma.send.updateMany({
+      where: claimWhere,
+      data: {
+        status: "PENDING",
+        attempts: { decrement: 1 },
+        lastError: "Deferred: pre-send screening check could not complete. Will retry automatically.",
+      },
+    });
+    if (requeued.count === 0) {
+      console.warn(
+        "[worker] skipped screening-error requeue because claim ownership was lost",
+        JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email })
+      );
+    }
+    return "failed";
+  }
+  if (!preSend.allowed) {
+    console.warn(
+      "[worker] pre-send screening blocked",
+      JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, category: preSend.category, severity: preSend.severity })
+    );
+    const claimWhere: Prisma.SendWhereInput = {
+      id: send.id,
+      status: "CLAIMED",
+      ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
+      ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
+    };
+    const blocked = await prisma.send.updateMany({
+      where: claimWhere,
+      data: { status: "SKIPPED", skipReason: preSend.reason },
+    });
+    if (blocked.count === 0) {
+      console.warn(
+        "[worker] skipped pre-send block update because claim ownership was lost",
+        JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email })
+      );
+      return "failed";
+    }
+    await prisma.campaignRecipientState?.updateMany?.({
+      where: { campaignId: campaign.id, email: send.email },
+      data: { state: "PAUSED", pausedReason: preSend.reason },
+    }).catch(() => undefined);
+    return "skipped";
+  }
 
   let attachments: { filename: string; contentType: string; content: Buffer }[];
   try {
@@ -1103,6 +1174,7 @@ export class SendWorker {
         fromEmail: true,
         replyTo: true,
         sendRatePerMinute: true,
+        outreachType: true,
         createdById: true,
         mailboxId: true,
         outreachIdentityId: true,

@@ -192,7 +192,17 @@ function ApproveDialog({ campaign, review, onClose, onDone }: { campaign: Campai
         <ul className="space-y-1.5 text-ink-muted">
           <li>• <strong className="text-ink">{plural(review.ready, "recipient")}</strong> will receive this email{skipped ? `; ${num(skipped)} will be skipped` : ""}.</li>
           <li>• The content and recipients are locked. Later template or list edits won't change this campaign.</li>
-          <li>• Nothing sends until someone presses <strong className="text-ink">Start sending</strong>.</li>
+          <li>
+            • Initial start time:{" "}
+            {campaign.scheduleConfig?.initialSendAt ? (
+              <strong className="text-ink">
+                {formatDateTime(campaign.scheduleConfig.initialSendAt)} ({campaign.scheduleConfig.timezone})
+              </strong>
+            ) : (
+              <strong className="text-ink">Not scheduled yet</strong>
+            )}
+            . Nothing sends until someone presses <strong className="text-ink">Start sending</strong>.
+          </li>
         </ul>
         <Checkbox checked={checked} onChange={(e) => setChecked(e.target.checked)} label="I've reviewed the recipients and the personalized preview." />
         {approve.isError && <Callout tone="danger">{errorMessage(approve.error)}</Callout>}
@@ -330,6 +340,18 @@ function StartSendingDialog({
       }
     >
       <div className="space-y-3">
+        {scheduleConfig.initialSendAt ? (
+          <Callout tone="info" title="Scheduled start time">
+            Initial emails (Step 0) will begin sending at{" "}
+            <strong>{formatDateTime(scheduleConfig.initialSendAt)}</strong> ({scheduleConfig.timezone}).
+          </Callout>
+        ) : (
+          <Callout tone="warning" title="Starts immediately on confirmation">
+            No future start date/time is set for Step 0. Clicking <strong>Start sending</strong> will begin
+            sending right away. Expand <strong>Advanced Sending Configuration</strong> below to schedule a future time.
+          </Callout>
+        )}
+
         <button
           type="button"
           onClick={() => setShowAdvanced((v) => !v)}
@@ -507,7 +529,7 @@ export function CampaignDetailPage() {
   const fromLine = `${c.fromName} <${c.fromEmail ?? "mailbox not configured"}>`;
   const r = review.data?.data;
   const canSubmit = Boolean(r && r.ready > 0 && r.templateErrors.length === 0);
-  const deliverable = c.counts.total - c.counts.skipped;
+  const deliverable = Math.max(0, c.counts.total - c.counts.skipped - c.counts.cancelled);
   const effectiveRate = Math.min(c.sendRatePerMinute, 10);
 
   const isOwner = c.createdById === user?.id || c.createdBy?.id === user?.id;
@@ -731,8 +753,8 @@ export function CampaignDetailPage() {
               </div>
               <div className="grid grid-cols-3 gap-6 sm:grid-cols-6">
                 <Stat label="Unique Recipients" value={num(uniqueRecipients)} hint={`${stepCount} step${stepCount === 1 ? "" : "s"}`} />
-                <Stat label="Emails Sent" value={num(c.counts.sent)} hint={`of ${num(deliverable)} touches`} />
-                <Stat label="Queued Touches" value={num(c.counts.pending)} />
+                <Stat label="Emails Sent" value={num(c.counts.sent)} hint={`of ${num(deliverable)} active touches`} />
+                <Stat label="Queued Touches" value={num(c.counts.pending)} hint={c.counts.cancelled > 0 ? `${num(c.counts.cancelled)} cancelled` : undefined} />
                 <Stat label="Unique Repliers" value={num(c.counts.uniqueReplied ?? c.counts.replied)} tone={(c.counts.uniqueReplied ?? c.counts.replied) ? "success" : "default"} />
                 <Stat label="Bounced" value={num(c.counts.uniqueBounced ?? c.counts.bounced)} tone={(c.counts.uniqueBounced ?? c.counts.bounced) ? "warning" : "default"} />
                 <Stat label="Unsubscribed" value={num(c.counts.uniqueUnsubscribed ?? c.counts.unsubscribed)} />
@@ -744,7 +766,7 @@ export function CampaignDetailPage() {
         <Tabs tabs={tabs} active={tabs.some((t) => t.key === tab) ? tab : tabs[0]!.key} onChange={setTab} />
 
         {tab === "review" && preApproval && (
-          review.isPending ? <PageLoader label="Checking recipients" /> : review.isError ? <ErrorState error={review.error} onRetry={() => review.refetch()} /> : <ReviewPanel review={review.data.data} fromLine={fromLine} mailboxId={c.mailboxId} />
+          review.isPending ? <PageLoader label="Checking recipients" /> : review.isError ? <ErrorState error={review.error} onRetry={() => review.refetch()} /> : <ReviewPanel review={review.data.data} fromLine={fromLine} mailboxId={c.mailboxId} campaignId={c.id} />
         )}
 
         {tab === "templates" && (
@@ -790,6 +812,12 @@ export function CampaignDetailPage() {
                 { label: "Submitted", value: c.approvalRequestedAt ? `${formatDateTime(c.approvalRequestedAt)}${c.approvalRequestedBy ? ` by ${c.approvalRequestedBy.name}` : ""}` : "—" },
                 { label: "Approved", value: c.approvedAt ? `${formatDateTime(c.approvedAt)}${c.approvedBy ? ` by ${c.approvedBy.name}` : ""}` : "—" },
                 { label: "Started", value: formatDateTime(c.startedAt) },
+                {
+                  label: "Initial start schedule",
+                  value: c.scheduleConfig?.initialSendAt
+                    ? `${formatDateTime(c.scheduleConfig.initialSendAt)} (${c.scheduleConfig.timezone})`
+                    : "Immediate on start (no future time set)",
+                },
                 { label: "Next scheduled send", value: c.nextScheduledAt ? formatDateTime(c.nextScheduledAt) : "—" },
                 { label: c.status === "CANCELLED" ? "Cancelled" : "Completed", value: formatDateTime(c.status === "CANCELLED" ? c.cancelledAt : c.completedAt) },
               ]}

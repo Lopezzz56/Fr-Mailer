@@ -8,6 +8,7 @@ import { ok } from "../lib/http.js";
 import { toListDto } from "../lib/serialize.js";
 import { assertListAccessible, assertListEditable, visibleListsWhere } from "../lib/resource-visibility.js";
 import { enqueueContactVerification } from "../services/email-verification.js";
+import { rescreenCampaignsForList } from "../services/recipient-screening.js";
 import { ContactListInputSchema, IdSchema, ListMembersInputSchema } from "../../shared/types.js";
 
 const router = Router();
@@ -87,6 +88,9 @@ router.post(
       select: { id: true, email: true, emailVerificationStatus: true, emailVerifiedAt: true },
     });
     enqueueContactVerification(addedContacts);
+    if (count > 0) {
+      await rescreenCampaignsForList(id);
+    }
     await audit(req, { action: "list.add_members", entityType: "ContactList", entityId: id, metadata: { name: list.name, added: count } });
     ok(res, { added: count, alreadyMembers: contactIds.length - count });
   })
@@ -101,6 +105,9 @@ router.post(
     const list = await prisma.contactList.findUnique({ where: { id } });
     assertListAccessible(list, req.user!);
     const { count } = await prisma.listMembership.deleteMany({ where: { contactListId: id, contactId: { in: contactIds } } });
+    if (count > 0) {
+      await rescreenCampaignsForList(id);
+    }
     await audit(req, { action: "list.remove_members", entityType: "ContactList", entityId: id, metadata: { removed: count } });
     ok(res, { removed: count });
   })

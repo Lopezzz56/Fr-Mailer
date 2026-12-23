@@ -546,6 +546,11 @@ router.post(
     });
 
     await audit(req, { action: "campaign.create", entityType: "Campaign", entityId: campaign.id, metadata: { name: campaign.name } });
+    // Stage 1: Screen attached ContactList immediately on campaign creation
+    const { screenCampaignRecipients } = await import("../services/recipient-screening.js");
+    await screenCampaignRecipients(campaign.id).catch((err) => {
+      console.error("[screening] initial screen on campaign create failed:", campaign.id, err instanceof Error ? err.message : err);
+    });
     ok(res, await loadDetail(campaign.id), 201);
   })
 );
@@ -714,6 +719,16 @@ router.patch(
         statusDuringEdit: current.status,
       },
     });
+    // Stage 1: Re-screen immediately when ContactList or campaign purpose changes
+    if (
+      (input.contactListId && input.contactListId !== current.contactListId) ||
+      (input.outreachType && input.outreachType !== current.outreachType)
+    ) {
+      const { screenCampaignRecipients } = await import("../services/recipient-screening.js");
+      await screenCampaignRecipients(id).catch((err) => {
+        console.error("[screening] rescreen on campaign update failed:", id, err instanceof Error ? err.message : err);
+      });
+    }
     ok(res, await loadDetail(id, req.user!, "VIEW"));
   })
 );
@@ -1971,6 +1986,37 @@ router.get(
     }
 
     ok(res, conv ? toConversationDto(conv) : null);
+  })
+);
+
+// Stage 1: Smart Recipient Screening endpoints
+router.get(
+  "/:id/screening",
+  requirePermission("campaigns.view"),
+  asyncHandler(async (req, res) => {
+    const campaignId = IdSchema.parse(req.params.id);
+    await loadDetail(campaignId, req.user!, "VIEW");
+    const { screenCampaignRecipients } = await import("../services/recipient-screening.js");
+    const result = await screenCampaignRecipients(campaignId);
+    ok(res, result);
+  })
+);
+
+router.post(
+  "/:id/screening/decisions",
+  requirePermission("campaigns.manage"),
+  asyncHandler(async (req, res) => {
+    const campaignId = IdSchema.parse(req.params.id);
+    await loadDetail(campaignId, req.user!, "VIEW");
+    const schema = z.object({
+      emails: z.array(z.string().trim().min(1)).min(1).max(2000),
+      decision: z.enum(["INCLUDE", "EXCLUDE", "ACKNOWLEDGE", "OVERRIDE"]),
+      reason: z.string().trim().max(500).optional().nullable(),
+    });
+    const parsed = schema.parse(req.body ?? {});
+    const { applyScreeningDecisions } = await import("../services/recipient-screening.js");
+    const result = await applyScreeningDecisions(req, campaignId, parsed);
+    ok(res, result);
   })
 );
 

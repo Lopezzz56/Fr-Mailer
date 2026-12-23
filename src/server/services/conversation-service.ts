@@ -7,6 +7,8 @@ import { Prisma } from "@prisma/client";
 import { getTransport, messageIdDomain } from "./mailer.js";
 import { getMailboxCredentialsForUser } from "./personal-mailbox.js";
 import { AppError } from "../middleware/error-handler.js";
+import { invalidateScreeningForEmail } from "./recipient-screening.js";
+import type { MeetingStatus } from "../../shared/screening.js";
 import type { SessionUser } from "../../shared/auth.js";
 import { extractNewReplyContent } from "../../shared/email-cleaner.js";
 import type {
@@ -58,6 +60,7 @@ export function toConversationDto(conv: {
   nextAction: string | null;
   nextActionDueAt: Date | null;
   meetingAt: Date | null;
+  meetingStatus?: MeetingStatus | null;
   meetingNotes: string | null;
   outcome: string | null;
   lastMessageAt: Date;
@@ -89,6 +92,7 @@ export function toConversationDto(conv: {
     nextAction: conv.nextAction,
     nextActionDueAt: conv.nextActionDueAt?.toISOString() ?? null,
     meetingAt: conv.meetingAt?.toISOString() ?? null,
+    meetingStatus: conv.meetingStatus ?? null,
     meetingNotes: conv.meetingNotes,
     outcome: conv.outcome,
     lastMessageAt: conv.lastMessageAt.toISOString(),
@@ -519,6 +523,7 @@ export async function updateConversation(
     nextActionDueAt?: Date | null;
     ownerId?: string | null;
     meetingAt?: Date | null;
+    meetingStatus?: MeetingStatus | null;
     meetingNotes?: string | null;
     outcome?: string | null;
     sentiment?: string | null;
@@ -532,6 +537,7 @@ export async function updateConversation(
       ...(input.nextActionDueAt !== undefined ? { nextActionDueAt: input.nextActionDueAt } : {}),
       ...(input.ownerId !== undefined ? { ownerId: input.ownerId } : {}),
       ...(input.meetingAt !== undefined ? { meetingAt: input.meetingAt } : {}),
+      ...(input.meetingStatus !== undefined ? { meetingStatus: input.meetingStatus } : {}),
       ...(input.meetingNotes !== undefined ? { meetingNotes: input.meetingNotes } : {}),
       ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
       ...(input.sentiment !== undefined ? { sentiment: input.sentiment } : {}),
@@ -580,6 +586,11 @@ export async function updateConversation(
     } catch {
       // In isolated test stubs, continue gracefully
     }
+  }
+
+  // Stage 1: Invalidate screening acknowledgements/overrides across OTHER campaigns when meeting/status changes
+  if (input.status !== undefined || input.meetingAt !== undefined || input.meetingStatus !== undefined) {
+    await invalidateScreeningForEmail(updated.recipientEmail, updated.campaignId).catch(() => undefined);
   }
 
   return toConversationDto(updated);
