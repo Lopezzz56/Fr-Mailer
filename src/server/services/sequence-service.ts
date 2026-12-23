@@ -13,6 +13,7 @@ import {
 } from "./personal-mailbox.js";
 import { revalidateSendAuthority } from "./sender-identity.js";
 import { storedAttachments } from "./template-storage.js";
+import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
 import {
@@ -117,26 +118,59 @@ export async function onStepSent(
   if (!send || !send.sentAt) return;
   const campaign = send.campaign;
   const nextStepIndex = send.stepIndex + 1;
-  const nextStep = campaign.sequenceSteps.find((s) => s.stepIndex === nextStepIndex);
+
+  // P0: Prefer the immutable approvedSequenceSnapshot whenever present — NEVER read mutable
+  // Template or CampaignSequenceStep rows for a campaign approved with a snapshot.
+  const frozenSnapshot = parseApprovedSequenceSnapshot((campaign as { approvedSequenceSnapshot?: unknown }).approvedSequenceSnapshot);
+  const effectiveSteps = frozenSnapshot
+    ? frozenSnapshot.steps.map((s) => ({
+        stepIndex: s.stepIndex,
+        purpose: s.purpose,
+        delayDays: s.delayDays,
+        delayBusinessDaysOnly: s.delayBusinessDaysOnly,
+        subjectMode: s.subjectMode,
+        customSubject: s.customSubject,
+        templateId: s.templateId,
+        template: {
+          id: s.templateId,
+          name: s.templateName,
+          version: s.templateVersion,
+          subject: s.subject,
+          bodyHtml: s.bodyHtml,
+          bodyText: s.bodyText,
+          attachments: s.attachments,
+        },
+      }))
+    : campaign.sequenceSteps;
+  const effectiveScheduleRaw = frozenSnapshot ? frozenSnapshot.scheduleConfig : campaign.scheduleConfig;
+  const nextStep = effectiveSteps.find((s) => s.stepIndex === nextStepIndex);
+
+  const markScheduled = async (client: Tx | typeof prisma) => {
+    await client.send.updateMany?.({
+      where: { id: send.id, followUpScheduledAt: null },
+      data: { followUpScheduledAt: new Date() },
+    });
+  };
 
   // 1. Update recipient state after this send
   const currentState = await db.campaignRecipientState.findUnique({
     where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
   });
 
-  // If already replied, bounced, or cancelled, do not advance
+  // If already replied, bounced, or cancelled, do not advance — mark durable scheduling complete
   if (
     currentState?.state === "REPLY_RECEIVED" ||
     currentState?.state === "BOUNCED" ||
     currentState?.state === "SUPPRESSED" ||
     currentState?.state === "CANCELLED"
   ) {
+    await markScheduled(db);
     return;
   }
 
   // 2. If no subsequent step, check whether higher step indices exist (gap!) before marking COMPLETED
   if (!nextStep) {
-    const hasHigherStep = campaign.sequenceSteps.some((s) => s.stepIndex > nextStepIndex);
+    const hasHigherStep = effectiveSteps.some((s) => s.stepIndex > nextStepIndex);
     if (hasHigherStep) {
       throw AppError.conflict(
         "SEQUENCE_GAP",
@@ -163,6 +197,7 @@ export async function onStepSent(
         lastMessageId: send.messageId,
       },
     });
+    await markScheduled(db);
     return;
   }
 
@@ -173,12 +208,13 @@ export async function onStepSent(
       where: { campaignId: send.campaignId, email: send.email },
       data: { state: "SUPPRESSED", cancelledReason: "Suppression detected before next step", nextActionAt: null },
     });
+    await markScheduled(db);
     return;
   }
 
-  // 4. Calculate next action time (respecting campaign scheduleConfig if configured)
-  const parsedSchedule = campaign.scheduleConfig
-    ? CampaignScheduleConfigSchema.safeParse(campaign.scheduleConfig)
+  // 4. Calculate next action time (respecting frozen scheduleConfig when approved with snapshot)
+  const parsedSchedule = effectiveScheduleRaw
+    ? CampaignScheduleConfigSchema.safeParse(effectiveScheduleRaw)
     : null;
   const scheduleCfg = parsedSchedule?.success ? parsedSchedule.data : null;
   const stepCfg = scheduleCfg?.steps.find((s) => s.stepIndex === nextStepIndex);
@@ -294,7 +330,7 @@ export async function onStepSent(
     },
   });
 
-  // Update recipient state
+  // Update recipient state & durably mark followUpScheduledAt on the completed Send
   await db.campaignRecipientState.upsert({
     where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
     update: {
@@ -318,6 +354,60 @@ export async function onStepSent(
       lastMessageId: send.messageId,
     },
   });
+  await markScheduled(db);
+}
+
+/**
+ * Durable, idempotent recovery worker for SENT messages whose follow-up scheduling failed
+ * after SMTP success (or whose worker crashed before completing onStepSent).
+ * Never resends the already-successful Send; creates at most one next-step Send protected
+ * by the unique constraint (campaignId, email, stepIndex).
+ */
+export async function recoverUnscheduledFollowUps(limit = 50): Promise<{
+  scanned: number;
+  recovered: number;
+  failed: number;
+  errors: Array<{ sendId: string; error: string }>;
+}> {
+  const unscheduled = await prisma.send.findMany({
+    where: {
+      status: "SENT",
+      sentAt: { not: null },
+      followUpScheduledAt: null,
+      campaign: { status: { in: ["SENDING", "PAUSED", "COMPLETED"] } },
+    },
+    orderBy: { sentAt: "asc" },
+    take: limit,
+    select: { id: true },
+  });
+
+  let recovered = 0;
+  let failed = 0;
+  const errors: Array<{ sendId: string; error: string }> = [];
+
+  for (const row of unscheduled) {
+    try {
+      await prisma.$transaction(async (tx) => {
+        await onStepSent(row.id, tx);
+      });
+      recovered++;
+    } catch (err) {
+      // Safe under concurrent recovery workers: P2002 means another worker won the unique upsert race.
+      const code = (err as { code?: string })?.code;
+      if (code === "P2002") {
+        await prisma.send.updateMany({
+          where: { id: row.id, followUpScheduledAt: null },
+          data: { followUpScheduledAt: new Date() },
+        });
+        recovered++;
+        continue;
+      }
+      failed++;
+      errors.push({ sendId: row.id, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  return { scanned: unscheduled.length, recovered, failed, errors };
 }
 
 /**

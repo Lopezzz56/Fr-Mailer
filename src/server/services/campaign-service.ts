@@ -28,6 +28,7 @@ import {
   type SequenceStepTemplateEntry,
 } from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
+import { buildApprovedSequenceSnapshot } from "./sequence-snapshot.js";
 import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
@@ -1119,6 +1120,18 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
         throw AppError.badRequest("NOT_READY", "All recipients were excluded by screening or validation.");
       }
 
+      const approvedAt = new Date();
+      const approvedSequenceSnapshot =
+        campaign.sequenceSteps.length > 0
+          ? buildApprovedSequenceSnapshot({
+              approvalHash: work.review.contentHash,
+              approvedAt,
+              scheduleConfig: campaign.scheduleConfig,
+              sequenceSteps: campaign.sequenceSteps,
+              storedAttachmentsFn: storedAttachments,
+            })
+          : null;
+
       await transition(
         tx,
         id,
@@ -1127,12 +1140,15 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           status: "APPROVED",
           approvedById: user.id,
           approvalRole: user.role,
-          approvedAt: new Date(),
+          approvedAt,
           subject: campaign.template.subject,
           bodyHtml: campaign.template.bodyHtml,
           bodyText: campaign.template.bodyText,
           contentHash: work.review.contentHash,
           recipientDigests: recipientDigests as unknown as Prisma.InputJsonValue,
+          ...(approvedSequenceSnapshot
+            ? { approvedSequenceSnapshot: approvedSequenceSnapshot as unknown as Prisma.InputJsonValue }
+            : {}),
         },
         "This campaign isn't waiting for approval."
       );
