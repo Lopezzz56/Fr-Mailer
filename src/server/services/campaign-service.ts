@@ -137,9 +137,28 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       ];
 
   const templateErrors: string[] = [];
+  const validatedTemplateIds = new Set<string>();
   for (const t of eligibleTemplates) {
+    validatedTemplateIds.add(t.id);
     const errs = validateTemplate({ subject: t.subject, bodyHtml: t.bodyHtml, bodyText: t.bodyText });
     for (const e of errs) templateErrors.push(`[${t.name}] ${e}`);
+  }
+  // Stage B safeguard: validate EVERY configured sequenceSteps[0..N] template mapping,
+  // even if a step's template is not listed in campaign_templates.
+  for (const st of campaign.sequenceSteps) {
+    if (!st.template) {
+      templateErrors.push(`[Step ${st.stepIndex}] Missing template mapping for sequence step ${st.stepIndex}.`);
+      continue;
+    }
+    if (!validatedTemplateIds.has(st.template.id)) {
+      validatedTemplateIds.add(st.template.id);
+      const errs = validateTemplate({
+        subject: st.template.subject,
+        bodyHtml: st.template.bodyHtml,
+        bodyText: st.template.bodyText,
+      });
+      for (const e of errs) templateErrors.push(`[Step ${st.stepIndex}: ${st.template.name}] ${e}`);
+    }
   }
 
   const rules: SelectionRule[] = campaign.rules.map((r) => ({
