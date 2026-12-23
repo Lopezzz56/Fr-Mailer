@@ -186,15 +186,40 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     enqueueContactVerification(staleOrUnverified);
   }
 
+  // When an explicit Step 0 sequence mapping exists and no targeting rules are configured,
+  // use the Step 0 template as the default/fallback for Step 0 sends instead of an unrelated
+  // template marked isFallback in campaign_templates (prevents sending a later follow-up as Step 0).
+  const step0 = campaign.sequenceSteps.find((s) => s.stepIndex === 0);
+  const useExplicitStep0 = Boolean(step0 && rules.length === 0);
+  const effectiveEligibleTemplates: EligibleTemplate[] = useExplicitStep0 && step0
+    ? [
+        ...eligibleTemplates.map((t) => ({ ...t, isFallback: t.id === step0.templateId })),
+        ...(eligibleTemplates.some((t) => t.id === step0.templateId)
+          ? []
+          : [
+              {
+                id: step0.template.id,
+                name: step0.template.name,
+                subject: step0.template.subject,
+                bodyHtml: step0.template.bodyHtml,
+                bodyText: step0.template.bodyText,
+                version: step0.template.version,
+                attachments: storedAttachments(step0.template.attachments),
+                isFallback: true,
+              },
+            ]),
+      ]
+    : eligibleTemplates;
+
   const selectionContext = {
-    templates: eligibleTemplates,
+    templates: effectiveEligibleTemplates,
     rules,
     overrides: overridesMap,
-    defaultTemplateId: campaign.templateId,
+    defaultTemplateId: useExplicitStep0 && step0 ? step0.templateId : campaign.templateId,
   };
 
   const countsByTemplate = new Map<string, number>();
-  for (const t of eligibleTemplates) countsByTemplate.set(t.id, 0);
+  for (const t of effectiveEligibleTemplates) countsByTemplate.set(t.id, 0);
 
   const work: ReviewWork = {
     review: {
