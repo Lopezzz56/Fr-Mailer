@@ -149,8 +149,28 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     const errs = validateTemplate({ subject: t.subject, bodyHtml: t.bodyHtml, bodyText: t.bodyText });
     for (const e of errs) templateErrors.push(`[${t.name}] ${e}`);
   }
-  // Stage B safeguard: validate EVERY configured sequenceSteps[0..N] template mapping,
-  // even if a step's template is not listed in campaign_templates.
+  // Stage B safeguard: validate sequence structure (contiguity, duplicates, Step 0 presence)
+  // AND validate EVERY configured sequenceSteps[0..N] template mapping.
+  if (campaign.sequenceSteps.length > 0) {
+    const seenIndexes = new Set<number>();
+    const sortedSteps = [...campaign.sequenceSteps].sort((a, b) => a.stepIndex - b.stepIndex);
+    for (const st of sortedSteps) {
+      if (seenIndexes.has(st.stepIndex)) {
+        templateErrors.push(`[Sequence] Duplicate sequence step index ${st.stepIndex}.`);
+      }
+      seenIndexes.add(st.stepIndex);
+    }
+    if (!seenIndexes.has(0)) {
+      templateErrors.push("[Sequence] Missing Step 0 (main template) in sequence configuration.");
+    } else {
+      for (let expected = 0; expected < seenIndexes.size; expected++) {
+        if (!seenIndexes.has(expected)) {
+          templateErrors.push(`[Sequence] Sequence gap detected: Step ${expected} is missing.`);
+          break;
+        }
+      }
+    }
+  }
   for (const st of campaign.sequenceSteps) {
     if (!st.template) {
       templateErrors.push(`[Step ${st.stepIndex}] Missing template mapping for sequence step ${st.stepIndex}.`);
@@ -479,20 +499,129 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     isFallback: Boolean(t.isFallback),
   }));
 
-  work.review.sample = work.ready.slice(0, sampleSize).map((r) => ({
-    contactId: r.contactId,
-    email: r.email,
-    subject: r.rendered.subject,
-    html: r.rendered.html,
-    text: r.rendered.text,
-    missingFields: [],
-    templateId: r.templateId,
-    templateName: r.templateName,
-    assignmentSource: r.assignmentSource,
-    assignmentReason: r.assignmentReason,
-    attachments: r.attachments.map(({ name }) => name),
-    isCustom: r.isCustom,
-  }));
+  const scheduleCfgRaw =
+    campaign.scheduleConfig && typeof campaign.scheduleConfig === "object"
+      ? (campaign.scheduleConfig as { steps?: { stepIndex: number; delayDays?: number; delayBusinessDaysOnly?: boolean; preferredTime?: string; allowedDays?: number[] }[] })
+      : null;
+  const scheduleStepMap = new Map((scheduleCfgRaw?.steps ?? []).map((s) => [s.stepIndex, s]));
+  const contactById = new Map(members.map((m) => [m.contact.id, m.contact]));
+
+  const buildSequencePreviews = (contactId: string, step0Subject: string, step0Html: string, step0Text: string, step0TemplateId: string, step0TemplateName: string, step0TemplateVersion: number, step0Attachments: string[]) => {
+    const contact = contactById.get(contactId);
+    const mergeData = contact ? contactMergeData(contact) : {};
+    if (campaign.sequenceSteps.length === 0) {
+      return [
+        {
+          stepIndex: 0,
+          label: "Main email",
+          templateId: step0TemplateId,
+          templateName: step0TemplateName,
+          templateVersion: step0TemplateVersion,
+          delayDays: 0,
+          delayBusinessDaysOnly: true,
+          subject: step0Subject,
+          html: step0Html,
+          text: step0Text,
+          attachments: step0Attachments,
+          missingFields: [],
+        },
+      ];
+    }
+
+    const sorted = [...campaign.sequenceSteps].sort((a, b) => a.stepIndex - b.stepIndex);
+    let prevSubject = step0Subject;
+    return sorted.map((st) => {
+      const schedStep = scheduleStepMap.get(st.stepIndex);
+      if (st.stepIndex === 0) {
+        return {
+          stepIndex: 0,
+          label: "Main email",
+          templateId: step0TemplateId,
+          templateName: step0TemplateName,
+          templateVersion: step0TemplateVersion,
+          delayDays: 0,
+          delayBusinessDaysOnly: true,
+          subject: step0Subject,
+          html: step0Html,
+          text: step0Text,
+          attachments: step0Attachments,
+          missingFields: [],
+        };
+      }
+      if (!st.template) {
+        return {
+          stepIndex: st.stepIndex,
+          label: `Follow-up ${st.stepIndex}`,
+          templateId: st.templateId,
+          templateName: "Missing template",
+          templateVersion: 0,
+          delayDays: schedStep?.delayDays ?? st.delayDays,
+          delayBusinessDaysOnly: schedStep?.delayBusinessDaysOnly ?? st.delayBusinessDaysOnly,
+          preferredTime: schedStep?.preferredTime,
+          allowedDays: schedStep?.allowedDays,
+          subject: "",
+          html: "",
+          text: "",
+          attachments: [],
+          missingFields: [],
+          error: `Missing template '${st.templateId}' for Step ${st.stepIndex}.`,
+        };
+      }
+      const rawSubject =
+        st.subjectMode === "THREADED"
+          ? (/^re:\s*/i.test(prevSubject.trim()) ? prevSubject.trim() : `Re: ${prevSubject.trim()}`)
+          : (st.customSubject || st.template.subject);
+      const renderedStep = renderEmail(
+        { subject: rawSubject, bodyHtml: st.template.bodyHtml, bodyText: st.template.bodyText },
+        mergeData
+      );
+      prevSubject = renderedStep.subject;
+      return {
+        stepIndex: st.stepIndex,
+        label: `Follow-up ${st.stepIndex}`,
+        templateId: st.template.id,
+        templateName: st.template.name,
+        templateVersion: st.template.version,
+        delayDays: schedStep?.delayDays ?? st.delayDays,
+        delayBusinessDaysOnly: schedStep?.delayBusinessDaysOnly ?? st.delayBusinessDaysOnly,
+        preferredTime: schedStep?.preferredTime,
+        allowedDays: schedStep?.allowedDays,
+        subject: renderedStep.subject,
+        html: renderedStep.html,
+        text: renderedStep.text,
+        attachments: storedAttachments(st.template.attachments).map(({ name }) => name),
+        missingFields: renderedStep.missingFields,
+      };
+    });
+  };
+
+  work.review.sample = work.ready.slice(0, sampleSize).map((r) => {
+    const attachmentNames = r.attachments.map(({ name }) => name);
+    return {
+      contactId: r.contactId,
+      email: r.email,
+      subject: r.rendered.subject,
+      html: r.rendered.html,
+      text: r.rendered.text,
+      missingFields: [],
+      templateId: r.templateId,
+      templateName: r.templateName,
+      assignmentSource: r.assignmentSource,
+      assignmentReason: r.assignmentReason,
+      attachments: attachmentNames,
+      isCustom: r.isCustom,
+      sequencePreviews: buildSequencePreviews(
+        r.contactId,
+        r.rendered.subject,
+        r.rendered.html,
+        r.rendered.text,
+        r.templateId,
+        r.templateName,
+        r.templateVersion,
+        attachmentNames
+      ),
+    };
+  });
 
   // Show at least one problem recipient's render when nobody is ready
   if (!work.review.sample.length && members[0]) {

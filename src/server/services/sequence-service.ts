@@ -281,6 +281,7 @@ export async function onStepSent(
       approvedAt,
       inReplyToId: send.messageId,
       templateId: nextStep.templateId,
+      templateVersion: nextStep.template.version,
       attachments: storedAttachments(nextStep.template.attachments),
       assignmentReason: `Sequence Step ${nextStepIndex}: ${nextStep.purpose}`,
     },

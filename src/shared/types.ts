@@ -743,6 +743,24 @@ export interface CampaignRecipientOverrideDto {
   createdAt: string;
 }
 
+export interface SequenceStepPreview {
+  stepIndex: number;
+  label: string;
+  templateId: string;
+  templateName: string;
+  templateVersion: number;
+  delayDays: number;
+  delayBusinessDaysOnly: boolean;
+  preferredTime?: string;
+  allowedDays?: number[];
+  subject: string;
+  html: string;
+  text: string;
+  attachments: string[];
+  missingFields: string[];
+  error?: string;
+}
+
 export interface ReviewRecipientSample {
   contactId: string;
   email: string;
@@ -756,6 +774,7 @@ export interface ReviewRecipientSample {
   assignmentReason: string;
   attachments?: string[];
   isCustom?: boolean;
+  sequencePreviews?: SequenceStepPreview[];
 }
 
 export interface TemplateBreakdownItem {
