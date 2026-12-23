@@ -532,7 +532,8 @@ export async function recordSendOutcome(
 
 export async function getWorkspaceTemplateAnalytics(
   userId: string,
-  query: TemplateAnalyticsQuery = {}
+  query: TemplateAnalyticsQuery = {},
+  role?: string
 ): Promise<WorkspaceTemplateAnalyticsDto> {
   const { campaignId, dateRange, hotelSegment, contactPersona, templateId } = query;
 
@@ -545,7 +546,7 @@ export async function getWorkspaceTemplateAnalytics(
   // Fetch all templates and campaigns
   const [allTemplates, allCampaigns, sends] = await Promise.all([
     prisma.template.findMany({
-      where: visibleTemplatesWhere(userId),
+      where: visibleTemplatesWhere(userId, role),
       orderBy: { name: "asc" },
       select: { id: true, name: true, subject: true, version: true },
     }),

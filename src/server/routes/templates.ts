@@ -83,12 +83,16 @@ router.get(
         : normalizedScope === "MINE"
           ? { createdById: user.id }
           : normalizedScope === "PERSONAL"
-            ? { scope: "PERSONAL", createdById: user.id }
+            ? user.role === "FOUNDER"
+              ? { scope: "PERSONAL" }
+              : { scope: "PERSONAL", createdById: user.id }
             : normalizedScope === "SHARED" || normalizedScope === "ORGANIZATION"
               ? { scope: normalizedScope }
               : normalizedScope === "CAMPAIGN"
-                ? { scope: "CAMPAIGN" }
-                : visibleTemplatesWhere(user.id);
+                ? user.role === "FOUNDER"
+                  ? { scope: "CAMPAIGN" }
+                  : { scope: "CAMPAIGN", createdById: user.id }
+                : visibleTemplatesWhere(user.id, user.role);
 
     const categoryWhere: Prisma.TemplateWhereInput = categoryParam
       ? { category: { equals: categoryParam, mode: "insensitive" } }

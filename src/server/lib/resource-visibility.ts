@@ -5,7 +5,8 @@ type UserIdentity = { id: string; role?: string };
 type TemplateVisibility = { id: string; scope: string; createdById: string | null };
 type ListVisibility = { id: string; createdById: string | null; isShared: boolean };
 
-export function visibleTemplatesWhere(userId: string): Prisma.TemplateWhereInput {
+export function visibleTemplatesWhere(userId: string, role?: string): Prisma.TemplateWhereInput {
+  if (role === "FOUNDER") return {};
   return {
     OR: [
       { scope: "ORGANIZATION" },

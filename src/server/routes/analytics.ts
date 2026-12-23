@@ -37,7 +37,7 @@ router.get(
       const template = await prisma.template.findUnique({ where: { id: query.templateId } });
       assertTemplateAccessible(template, req.user!);
     }
-    const data = await getWorkspaceTemplateAnalytics(req.user!.id, query);
+    const data = await getWorkspaceTemplateAnalytics(req.user!.id, query, req.user!.role);
     ok(res, data);
   })
 );
