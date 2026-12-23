@@ -714,12 +714,33 @@ export async function sendOneDetailed(campaign: {
       }
     }
 
-    // 3. Inbox monitoring health check: defer if monitoring is unhealthy or stale
+    // 3. Inbox monitoring health check: fail safely when disabled or unhealthy for automated follow-ups
+    if (current?.automationMode === "AUTOMATIC" && !env.IMAP_POLL_ENABLED) {
+      await prisma.send.updateMany({
+        where: {
+          id: send.id,
+          status: "CLAIMED",
+          ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
+          ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
+        },
+        data: {
+          status: "PENDING",
+          attempts: { decrement: 1 },
+          lastError: "Deferred: IMAP inbox monitoring is disabled (IMAP_POLL_ENABLED=false), so automatic follow-ups cannot verify reply stopping.",
+        },
+      });
+      return "deferred";
+    }
     const inboxIdentity = await resolveInboxSafetyIdentity(campaign);
     const inboxHealth = await isInboxMonitoringSafe(inboxIdentity);
     if (!inboxHealth.safe) {
-      await prisma.send.update({
-        where: { id: send.id },
+      await prisma.send.updateMany({
+        where: {
+          id: send.id,
+          status: "CLAIMED",
+          ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
+          ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
+        },
         data: { status: "PENDING", attempts: { decrement: 1 }, lastError: `Deferred: ${inboxHealth.reason}` },
       });
       return "deferred";
@@ -880,6 +901,53 @@ export async function sendOneDetailed(campaign: {
     headers["References"] = send.inReplyToId;
   }
 
+  // P0 #1 Atomic dispatch boundary: immediately before SMTP handoff, confirm we STILL own the
+  // CLAIMED row, the campaign is STILL SENDING, and the recipient has not entered a terminal state.
+  // Once getTransport(mailbox).send() begins, an in-flight email cannot be recalled.
+  const claimWhere: Prisma.SendWhereInput = {
+    id: send.id,
+    status: "CLAIMED",
+    ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
+    ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
+  };
+  const [freshSend, freshCampaign, freshRecipientState] = await Promise.all([
+    prisma.send.findUnique({ where: { id: send.id }, select: { status: true, claimedAt: true, attempts: true } }),
+    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true } }),
+    prisma.campaignRecipientState?.findUnique?.({
+      where: { campaignId_email: { campaignId: campaign.id, email: send.email } },
+      select: { state: true },
+    }) ?? Promise.resolve(null),
+  ]);
+  if (
+    !freshSend ||
+    freshSend.status !== "CLAIMED" ||
+    (send.claimedAt && freshSend.claimedAt && freshSend.claimedAt.getTime() !== send.claimedAt.getTime()) ||
+    freshSend.attempts !== send.attempts
+  ) {
+    console.warn(
+      "[worker] aborting SMTP dispatch because send claim was cancelled or superseded",
+      JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, currentStatus: freshSend?.status ?? "MISSING" })
+    );
+    return "skipped";
+  }
+  if (!freshCampaign || freshCampaign.status !== "SENDING") {
+    await prisma.send.updateMany({
+      where: claimWhere,
+      data: { status: "PENDING", attempts: { decrement: 1 } },
+    });
+    return "deferred";
+  }
+  if (
+    freshRecipientState &&
+    ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"].includes(freshRecipientState.state)
+  ) {
+    await prisma.send.updateMany({
+      where: claimWhere,
+      data: { status: "CANCELLED", skipReason: `Recipient entered terminal state before dispatch: ${freshRecipientState.state}` },
+    });
+    return "skipped";
+  }
+
   try {
     await getTransport(mailbox).send({
       to: send.email,
@@ -897,8 +965,8 @@ export async function sendOneDetailed(campaign: {
     const outcome = classifySmtpError(err);
     switch (outcome.kind) {
       case "rejected":
-        await prisma.send.update({
-          where: { id: send.id },
+        await prisma.send.updateMany({
+          where: claimWhere,
           data: { status: "FAILED", lastError: `Rejected: ${outcome.message}`, ...(outcome.badAddress ? { bouncedAt: new Date() } : {}) },
         });
         if (outcome.badAddress) {
@@ -911,11 +979,11 @@ export async function sendOneDetailed(campaign: {
         }
         break;
       case "temporary":
-        await prisma.send.update({ where: { id: send.id }, data: { status: "FAILED", lastError: `Temporarily refused: ${outcome.message}` } });
+        await prisma.send.updateMany({ where: claimWhere, data: { status: "FAILED", lastError: `Temporarily refused: ${outcome.message}` } });
         break;
       case "not_sent":
-        // Nothing left our side: put it back and stop the campaign so a person can fix the mailbox
-        await prisma.send.update({ where: { id: send.id }, data: { status: "PENDING", attempts: { decrement: 1 }, lastError: outcome.message } });
+        // Nothing left our side: put it back ONLY if we still own the claim, and stop the campaign
+        await prisma.send.updateMany({ where: claimWhere, data: { status: "PENDING", attempts: { decrement: 1 }, lastError: outcome.message } });
         await pauseCampaign(
           null,
           campaign.id,
@@ -923,16 +991,17 @@ export async function sendOneDetailed(campaign: {
         ).catch(() => undefined);
         break;
       case "unknown":
-        await prisma.send.update({ where: { id: send.id }, data: { status: "UNKNOWN", lastError: `Interrupted: ${outcome.message}` } });
+        await prisma.send.updateMany({ where: claimWhere, data: { status: "UNKNOWN", lastError: `Interrupted: ${outcome.message}` } });
         break;
     }
     await finishIfDone(campaign.id);
     return "failed";
   }
 
-  // Outside the catch: if this write fails the row stays CLAIMED -> UNKNOWN on next boot, never resent
-  await prisma.send.update({
-    where: { id: send.id },
+  // Outside the catch: if this write fails the row stays CLAIMED -> UNKNOWN on next boot, never resent.
+  // Use conditional claimWhere so a late worker cannot overwrite a concurrent terminal state.
+  const sentUpdate = await prisma.send.updateMany({
+    where: claimWhere,
     data: {
       status: "SENT",
       sentAt: new Date(),
@@ -947,6 +1016,13 @@ export async function sendOneDetailed(campaign: {
       identityApprovedById: senderSnapshot.identityApprovedById,
     },
   });
+  if (sentUpdate.count === 0) {
+    console.warn(
+      "[worker] SMTP handoff succeeded after claim changed concurrently; preserved concurrent state (email could not be recalled)",
+      JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email })
+    );
+    return "sent";
+  }
   await onStepSent(send.id).catch(async (err) => {
     const message = err instanceof Error ? err.message : "unknown follow-up scheduling error";
     console.error(`[worker] onStepSent failed for send ${send.id}: ${message}`);

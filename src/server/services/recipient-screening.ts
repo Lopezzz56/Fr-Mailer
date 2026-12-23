@@ -777,6 +777,18 @@ export async function checkPreSendScreening(params: {
   };
   const classification = classifyScreening(evidence, params.campaignPurpose);
 
+  // Load the campaign's OWN stored screening decision for EVERY severity (not just BLOCK).
+  // Respects explicit EXCLUDE decisions, default-excluded warnings (e.g. PREVIOUSLY_REPLIED),
+  // stale decisions, and non-overridable hard blocks.
+  const stored = await prisma.campaignRecipientScreening.findUnique({
+    where: { campaignId_email: { campaignId: params.campaignId, email: params.email } },
+    select: {
+      decision: true,
+      decidedEvidenceHash: true,
+      decidedPurpose: true,
+    },
+  });
+
   if (classification.severity === "HARD_BLOCK") {
     return {
       allowed: false,
@@ -786,16 +798,19 @@ export async function checkPreSendScreening(params: {
     };
   }
 
+  // Explicit EXCLUDE decision on this campaign ALWAYS blocks sending regardless of severity.
+  if (stored?.decision === "EXCLUDE") {
+    return {
+      allowed: false,
+      reason: "Pre-send blocked: recipient was explicitly excluded during screening.",
+      category: classification.category,
+      severity: classification.severity,
+    };
+  }
+
+  const currentHash = hashString(canonicalEvidenceSnapshot(evidence, params.campaignPurpose));
+
   if (classification.severity === "BLOCK") {
-    const currentHash = hashString(canonicalEvidenceSnapshot(evidence, params.campaignPurpose));
-    const stored = await prisma.campaignRecipientScreening.findUnique({
-      where: { campaignId_email: { campaignId: params.campaignId, email: params.email } },
-      select: {
-        decision: true,
-        decidedEvidenceHash: true,
-        decidedPurpose: true,
-      },
-    });
     const validOverride =
       stored?.decision === "OVERRIDE" &&
       !isDecisionStale({
@@ -810,6 +825,28 @@ export async function checkPreSendScreening(params: {
       return {
         allowed: false,
         reason: `Pre-send blocked (no valid override): ${classification.reason}`,
+        category: classification.category,
+        severity: classification.severity,
+      };
+    }
+  }
+
+  // Default-excluded warnings (e.g. PREVIOUSLY_REPLIED) require a valid, non-stale ACKNOWLEDGE or OVERRIDE.
+  if (classification.severity === "WARN" && classification.defaultDecision === "EXCLUDE") {
+    const validAckOrOverride =
+      (stored?.decision === "ACKNOWLEDGE" || stored?.decision === "OVERRIDE") &&
+      !isDecisionStale({
+        decision: stored.decision,
+        decidedEvidenceHash: stored.decidedEvidenceHash,
+        decidedPurpose: stored.decidedPurpose as CampaignOutreachType | null,
+        currentEvidenceHash: currentHash,
+        currentPurpose: params.campaignPurpose,
+      });
+
+    if (!validAckOrOverride) {
+      return {
+        allowed: false,
+        reason: `Pre-send blocked (warning requires acknowledgement): ${classification.reason}`,
         category: classification.category,
         severity: classification.severity,
       };
