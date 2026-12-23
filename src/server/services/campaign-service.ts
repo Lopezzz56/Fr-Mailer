@@ -485,10 +485,33 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       ),
     })),
   ].sort((a, b) => a.email.localeCompare(b.email));
+  // P0 #4: Fold the COMPLETE sequence configuration (step indices, template IDs/versions/content,
+  // attachments, subject mode, delays) and scheduleConfig (windows, timezone, endDate) into contentHash
+  // so ANY change after review invalidates stale approval and requires re-review.
+  const sequenceFingerprint = [...campaign.sequenceSteps]
+    .sort((a, b) => a.stepIndex - b.stepIndex)
+    .map((st) => ({
+      stepIndex: st.stepIndex,
+      templateId: st.templateId,
+      templateVersion: st.template?.version ?? null,
+      subject: st.template?.subject ?? null,
+      bodyHtml: st.template?.bodyHtml ?? null,
+      bodyText: st.template?.bodyText ?? null,
+      attachments: storedAttachments(st.template?.attachments)
+        .map((a) => `${a.id}:${a.size}:${a.name}`)
+        .sort(),
+      subjectMode: st.subjectMode,
+      customSubject: st.customSubject,
+      delayDays: st.delayDays,
+      delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+    }));
+
   work.review.contentHash = hashString(
     JSON.stringify({
       base: work.review.contentHash,
       purpose: campaign.outreachType,
+      sequence: sequenceFingerprint,
+      scheduleConfig: campaign.scheduleConfig ?? null,
       recipients: perRecipientPairs,
     })
   );

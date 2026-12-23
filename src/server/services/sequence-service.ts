@@ -134,8 +134,15 @@ export async function onStepSent(
     return;
   }
 
-  // 2. If no subsequent step, sequence is completed
+  // 2. If no subsequent step, check whether higher step indices exist (gap!) before marking COMPLETED
   if (!nextStep) {
+    const hasHigherStep = campaign.sequenceSteps.some((s) => s.stepIndex > nextStepIndex);
+    if (hasHigherStep) {
+      throw AppError.conflict(
+        "SEQUENCE_GAP",
+        `Sequence step ${nextStepIndex} is missing even though later steps exist. Refusing to mark sequence completed.`
+      );
+    }
     await db.campaignRecipientState.upsert({
       where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
       update: {
@@ -408,12 +415,32 @@ export async function approveFollowUpSend(
   }
 
   await prisma.$transaction(async (tx) => {
-    await tx.send.update({
-      where: { id: sendId },
+    const approved = await tx.send.updateMany({
+      where: { id: sendId, campaignId, status: "PENDING" },
       data: { approvedAt: new Date() },
     });
+    if (approved.count !== 1) {
+      throw AppError.conflict(
+        "INVALID_STATUS",
+        "This follow-up was cancelled, sent, or modified concurrently and can no longer be approved."
+      );
+    }
+    const stateCheck = await tx.campaignRecipientState.findUnique({
+      where: { campaignId_email: { campaignId, email: send.email } },
+      select: { state: true },
+    });
+    if (stateCheck && ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED", "COMPLETED"].includes(stateCheck.state)) {
+      throw AppError.conflict(
+        "INELIGIBLE",
+        `Cannot approve follow-up: recipient is already in state ${stateCheck.state}.`
+      );
+    }
     await tx.campaignRecipientState.updateMany({
-      where: { campaignId, email: send.email },
+      where: {
+        campaignId,
+        email: send.email,
+        state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED", "COMPLETED"] },
+      },
       data: { state: "FOLLOW_UP_SCHEDULED" },
     });
   });
