@@ -1,5 +1,5 @@
 // Toast notifications for completed actions (errors that block a task are shown inline instead)
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { CheckCircle2, X, XCircle } from "lucide-react";
 import { cn } from "../../lib/cn";
@@ -20,11 +20,22 @@ const ToastContext = createContext<ToastApi | null>(null);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const recentKeys = useRef<Map<string, number>>(new Map());
 
   const dismiss = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   const push = useCallback(
     (tone: Toast["tone"], title: string, description?: string) => {
-      const id = Date.now() + Math.random();
+      const key = `${tone}::${title}::${description ?? ""}`;
+      const now = Date.now();
+      const last = recentKeys.current.get(key);
+      if (last && now - last < 4000) return;
+      recentKeys.current.set(key, now);
+      if (recentKeys.current.size > 50) {
+        for (const [k, ts] of recentKeys.current) {
+          if (now - ts >= 4000) recentKeys.current.delete(k);
+        }
+      }
+      const id = now + Math.random();
       setToasts((t) => [...t.slice(-3), { id, tone, title, description }]);
       setTimeout(() => dismiss(id), tone === "error" ? 8000 : 4000);
     },

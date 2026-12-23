@@ -83,6 +83,7 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
   const query = useQuery({
     queryKey: ["campaign-screening", campaignId],
     queryFn: () => api.get<ScreeningResponse>(`/api/campaigns/${campaignId}/screening`),
+    staleTime: 20_000,
   });
 
   const decide = useMutation({

@@ -110,6 +110,7 @@ export const useContactVerificationSummary = (listId?: string) =>
   useQuery({
     queryKey: ["contacts", "verification-summary", listId ?? "all"] as const,
     queryFn: () => api.get<ContactVerificationSummaryDto>(`/api/contacts/verification-summary${qs({ listId })}`),
+    staleTime: 30_000,
     refetchInterval: (query) => ((query.state.data?.data.pending ?? 0) > 0 ? 3_000 : false),
   });
 
