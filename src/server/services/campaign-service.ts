@@ -22,6 +22,7 @@ import { unsubscribeHeaders, unsubscribeUrl, withFooter } from "./unsubscribe.js
 
 import { selectTemplateForRecipient, type EligibleTemplate, type SelectionRule } from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
+import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
   DEFAULT_ALLOWED_DAYS,
@@ -697,6 +698,77 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
         throw AppError.badRequest("NOT_READY", "This campaign has no recipients ready to receive it.");
       }
 
+      // Stage 1: Acquire deterministic per-email PostgreSQL advisory locks inside the approval transaction
+      // so concurrent approvals targeting the same email serialize cleanly.
+      const lockEmails = [...new Set(work.ready.map((r) => r.email.toLowerCase()))].sort();
+      for (const em of lockEmails) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${em}))`;
+      }
+
+      // Recompute org-wide screening inside the transaction after acquiring locks
+      const screening = await screenCampaignRecipients(id, tx);
+      const screeningByEmail = new Map(screening.rows.map((r) => [r.email.toLowerCase(), r]));
+      const blockedReady: string[] = [];
+      const staleAckReady: string[] = [];
+      const approvedReady = [];
+      const screeningSkipped: Array<{ contactId: string; email: string; reason: string; templateId?: string; templateVersion?: number; assignmentReason?: string }> = [];
+      const recipientDigests: Record<string, string> = {};
+
+      for (const r of work.ready) {
+        const sr = screeningByEmail.get(r.email.toLowerCase());
+        if (!sr) {
+          approvedReady.push(r);
+          continue;
+        }
+        recipientDigests[r.email.toLowerCase()] = hashString(
+          JSON.stringify({
+            email: r.email.toLowerCase(),
+            subject: r.rendered.subject,
+            html: r.rendered.html,
+            text: r.rendered.text,
+            purpose: screening.campaignPurpose,
+            decision: sr.effectiveDecision,
+            category: sr.category,
+            evidenceHash: sr.evidenceHash,
+            reason: sr.decisionReason ?? null,
+          })
+        );
+        if (sr.hardBlocked || sr.effectiveDecision === "EXCLUDE") {
+          screeningSkipped.push({
+            contactId: r.contactId,
+            email: r.email,
+            reason: `Screening (${sr.category}): ${sr.reason}`,
+            templateId: r.templateId,
+            templateVersion: r.templateVersion,
+            assignmentReason: r.assignmentReason,
+          });
+          continue;
+        }
+        if (sr.requiresOverride) {
+          blockedReady.push(r.email);
+          continue;
+        }
+        if (sr.stale) {
+          staleAckReady.push(r.email);
+          continue;
+        }
+        approvedReady.push(r);
+      }
+
+      if (blockedReady.length > 0 || staleAckReady.length > 0) {
+        const parts: string[] = [];
+        if (blockedReady.length) parts.push(`${blockedReady.length} blocked recipient(s) require Founder/Founder Office override`);
+        if (staleAckReady.length) parts.push(`${staleAckReady.length} recipient(s) have stale acknowledgements requiring re-review`);
+        throw AppError.conflict(
+          "SCREENING_BLOCKED",
+          `Approval halted by recipient screening: ${parts.join("; ")}.`,
+          { blockedEmails: blockedReady, staleEmails: staleAckReady }
+        );
+      }
+      if (approvedReady.length === 0) {
+        throw AppError.badRequest("NOT_READY", "All recipients were excluded by screening or validation.");
+      }
+
       await transition(
         tx,
         id,
@@ -710,11 +782,12 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           bodyHtml: campaign.template.bodyHtml,
           bodyText: campaign.template.bodyText,
           contentHash: work.review.contentHash,
+          recipientDigests: recipientDigests as unknown as Prisma.InputJsonValue,
         },
         "This campaign isn't waiting for approval."
       );
 
-      const rows: Prisma.SendCreateManyInput[] = work.ready.map((r) => {
+      const rows: Prisma.SendCreateManyInput[] = approvedReady.map((r) => {
         const sendId = crypto.randomUUID();
         const content = withFooter(r.rendered.html, r.rendered.text, unsubscribeUrl(sendId), campaign.fromName);
         return {
@@ -744,7 +817,7 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           attachments: r.attachments,
         };
       });
-      for (const s of work.skipped) {
+      for (const s of [...work.skipped, ...screeningSkipped]) {
         const sendId = crypto.randomUUID();
         rows.push({
           id: sendId,

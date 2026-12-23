@@ -1974,4 +1974,35 @@ router.get(
   })
 );
 
+// Stage 1: Smart Recipient Screening endpoints
+router.get(
+  "/:id/screening",
+  requirePermission("campaigns.view"),
+  asyncHandler(async (req, res) => {
+    const campaignId = IdSchema.parse(req.params.id);
+    await loadDetail(campaignId, req.user!, "VIEW");
+    const { screenCampaignRecipients } = await import("../services/recipient-screening.js");
+    const result = await screenCampaignRecipients(campaignId);
+    ok(res, result);
+  })
+);
+
+router.post(
+  "/:id/screening/decisions",
+  requirePermission("campaigns.manage"),
+  asyncHandler(async (req, res) => {
+    const campaignId = IdSchema.parse(req.params.id);
+    await loadDetail(campaignId, req.user!, "VIEW");
+    const schema = z.object({
+      emails: z.array(z.string().trim().min(1)).min(1).max(2000),
+      decision: z.enum(["INCLUDE", "EXCLUDE", "ACKNOWLEDGE", "OVERRIDE"]),
+      reason: z.string().trim().max(500).optional().nullable(),
+    });
+    const parsed = schema.parse(req.body ?? {});
+    const { applyScreeningDecisions } = await import("../services/recipient-screening.js");
+    const result = await applyScreeningDecisions(req, campaignId, parsed);
+    ok(res, result);
+  })
+);
+
 export default router;

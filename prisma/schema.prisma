@@ -37,6 +37,26 @@ enum CampaignOutreachType {
   OTHER
 }
 
+enum ScreeningSeverity {
+  HARD_BLOCK
+  BLOCK
+  WARN
+  CLEAR
+}
+
+enum ScreeningDecision {
+  INCLUDE
+  EXCLUDE
+  ACKNOWLEDGE
+  OVERRIDE
+}
+
+enum MeetingStatus {
+  BOOKED
+  HELD
+  CANCELLED
+}
+
 enum CampaignAutomationMode {
   MANUAL
   APPROVAL_REQUIRED
@@ -196,6 +216,7 @@ model Contact {
   campaignOverrides CampaignRecipientOverride[]
   recipientStates   CampaignRecipientState[]
   conversations     Conversation[]
+  recipientScreenings CampaignRecipientScreening[]
 
   @@index([company])
   @@index([hotelSegment])
@@ -315,10 +336,11 @@ model Campaign {
   scheduleConfig    Json?
 
   // Frozen at approval — what recipients actually receive, regardless of later template edits
-  subject     String?
-  bodyHtml    String?
-  bodyText    String?
-  contentHash String?
+  subject          String?
+  bodyHtml         String?
+  bodyText         String?
+  contentHash      String?
+  recipientDigests Json?
 
   createdById           String?
   createdBy             User?     @relation("CampaignCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
@@ -343,8 +365,9 @@ model Campaign {
   sequenceSteps      CampaignSequenceStep[]
   recipientStates    CampaignRecipientState[]
   sends              Send[]
-  collaborators      CampaignCollaborator[]
-  conversations      Conversation[]
+  collaborators       CampaignCollaborator[]
+  conversations       Conversation[]
+  recipientScreenings CampaignRecipientScreening[]
 
   @@index([status])
   @@index([contactListId])
@@ -634,6 +657,7 @@ model User {
   outreachIdentities     OutreachIdentity[]     @relation("UserOutreachIdentities")
   sendsInitiated         Send[]                 @relation("SendSentBy")
   conversationsOwned     Conversation[]         @relation("ConversationOwner")
+  screeningDecisions     CampaignRecipientScreening[] @relation("ScreeningDecidedBy")
 
   @@index([role, status])
   @@map("users")
@@ -803,6 +827,7 @@ model Conversation {
   nextAction      String?
   nextActionDueAt DateTime?          @db.Timestamptz
   meetingAt       DateTime?          @db.Timestamptz
+  meetingStatus   MeetingStatus?
   meetingNotes    String?
   outcome         String?
   lastMessageAt   DateTime           @default(now()) @db.Timestamptz
@@ -846,5 +871,37 @@ model ConversationMessage {
   @@index([inReplyTo])
   @@index([sendId])
   @@map("conversation_messages")
+}
+
+// Stage 1: Organisation-wide recipient screening decisions, acknowledgements, and overrides
+model CampaignRecipientScreening {
+  id                  String               @id @default(cuid())
+  campaignId          String
+  campaign            Campaign             @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contactId           String?
+  contact             Contact?             @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  email               String               @db.Citext
+  severity            ScreeningSeverity
+  category            String
+  reason              String
+  evidenceHash        String
+  evidence            Json                 @default("{}")
+  campaignPurpose     CampaignOutreachType
+  decision            ScreeningDecision?
+  decisionReason      String?
+  decidedById         String?
+  decidedBy           User?                @relation("ScreeningDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+  decidedAt           DateTime?            @db.Timestamptz
+  decidedEvidenceHash String?
+  decidedPurpose      CampaignOutreachType?
+  stale               Boolean              @default(false)
+  screenedAt          DateTime             @default(now()) @db.Timestamptz
+  createdAt           DateTime             @default(now()) @db.Timestamptz
+  updatedAt           DateTime             @updatedAt @db.Timestamptz
+
+  @@unique([campaignId, email])
+  @@index([campaignId, severity])
+  @@index([email])
+  @@map("campaign_recipient_screenings")
 }
 

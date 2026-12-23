@@ -16,6 +16,7 @@ import { getTransport } from "./mailer.js";
 import { classifySmtpError } from "./smtp-outcome.js";
 import { unsubscribeHeaders, unsubscribeUrl } from "./unsubscribe.js";
 import { pauseCampaign } from "./campaign-service.js";
+import { checkPreSendScreening } from "./recipient-screening.js";
 import { isInboxMonitoringSafe } from "./inbox-monitor.js";
 import { onStepSent } from "./sequence-service.js";
 import {
@@ -773,6 +774,30 @@ export async function sendOneDetailed(campaign: {
   const mailbox = authority.mailbox;
   const senderSnapshot = authority.snapshot;
 
+  // Stage 1 pre-send safety guard (after atomic claim, BEFORE SMTP, no DB lock held across SMTP)
+  // Excludes current campaign; blocks hard-blocks always and blocks unless a valid non-stale override exists.
+  const preSend = await checkPreSendScreening({
+    campaignId: campaign.id,
+    campaignOwnerId: campaign.createdById ?? null,
+    campaignPurpose: ((campaign as any).outreachType ?? "CUSTOMER_OUTREACH") as any,
+    email: send.email,
+  }).catch(() => ({ allowed: true as const }));
+  if (!preSend.allowed) {
+    console.warn(
+      "[worker] pre-send screening blocked",
+      JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, category: preSend.category, severity: preSend.severity })
+    );
+    await prisma.send.update({
+      where: { id: send.id },
+      data: { status: "SKIPPED", skipReason: preSend.reason },
+    });
+    await prisma.campaignRecipientState?.updateMany?.({
+      where: { campaignId: campaign.id, email: send.email },
+      data: { state: "PAUSED", pausedReason: preSend.reason },
+    }).catch(() => undefined);
+    return "skipped";
+  }
+
   let attachments: { filename: string; contentType: string; content: Buffer }[];
   try {
     attachments = await Promise.all(
@@ -1103,6 +1128,7 @@ export class SendWorker {
         fromEmail: true,
         replyTo: true,
         sendRatePerMinute: true,
+        outreachType: true,
         createdById: true,
         mailboxId: true,
         outreachIdentityId: true,
