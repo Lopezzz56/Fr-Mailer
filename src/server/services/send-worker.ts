@@ -396,7 +396,7 @@ export async function releaseLease(name: string, owner: string): Promise<void> {
   await prisma.$executeRaw`DELETE FROM settings WHERE key = ${`lease:${name}`} AND value->>'owner' = ${owner}`;
 }
 
-/** True if any sending campaign still has queued messages that are claimable */
+/** True if any sending campaign still has queued messages or unscheduled follow-up recovery work */
 export async function hasQueuedWork(): Promise<boolean> {
   const now = new Date();
   const next = await prisma.send.findFirst({
@@ -415,7 +415,17 @@ export async function hasQueuedWork(): Promise<boolean> {
     },
     select: { id: true },
   });
-  return Boolean(next);
+  if (next) return true;
+  const needsRecovery = await prisma.send.findFirst({
+    where: {
+      status: "SENT",
+      sentAt: { not: null },
+      followUpScheduledAt: null,
+      campaign: { status: { in: ["SENDING", "PAUSED", "COMPLETED"] } },
+    },
+    select: { id: true },
+  });
+  return Boolean(needsRecovery);
 }
 
 /**
@@ -430,6 +440,18 @@ export async function hasEligiblePendingWork(
   nowMs = Date.now()
 ): Promise<boolean> {
   if (liveSendingBlocker()) return false;
+
+  // Check for durable follow-up recovery work even if no ordinary queued sends are waiting.
+  const needsRecovery = await prisma.send.findFirst({
+    where: {
+      status: "SENT",
+      sentAt: { not: null },
+      followUpScheduledAt: null,
+      campaign: { status: { in: ["SENDING", "PAUSED", "COMPLETED"] } },
+    },
+    select: { id: true },
+  });
+  if (needsRecovery) return true;
 
   const nowDate = new Date(nowMs);
   const campaigns = await prisma.campaign.findMany({
