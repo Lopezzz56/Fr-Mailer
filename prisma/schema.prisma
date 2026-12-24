@@ -210,6 +210,8 @@ model Contact {
 
   createdById       String?
   createdBy         User?                      @relation("ContactCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  personId          String?
+  person            Person?                    @relation(fields: [personId], references: [id], onDelete: SetNull)
   memberships       ListMembership[]
   enrichments       Enrichment[]
   sends             Send[]
@@ -222,8 +224,65 @@ model Contact {
   @@index([hotelSegment])
   @@index([contactPersona])
   @@index([createdById])
+  @@index([personId])
   @@index([emailVerificationStatus])
   @@map("contacts")
+}
+
+// ---------------------------------------------------------------------------
+// Person Identity Foundation (PR #5 Phase 1 — additive only)
+// ---------------------------------------------------------------------------
+
+enum PersonEmailType {
+  WORK
+  PERSONAL
+  ROLE
+  OTHER
+}
+
+enum PersonEmailStatus {
+  ACTIVE
+  BOUNCED
+  INVALID
+  UNVERIFIED
+}
+
+model Person {
+  id          String   @id @default(cuid())
+  displayName String?
+  firstName   String?
+  lastName    String?
+  company     String?
+  title       String?
+  phone       String?
+  notes       String?
+  createdById String?
+  createdAt   DateTime @default(now()) @db.Timestamptz
+  updatedAt   DateTime @updatedAt @db.Timestamptz
+
+  contacts       Contact[]
+  emailAddresses PersonEmailAddress[]
+
+  @@index([company])
+  @@index([createdById])
+  @@map("persons")
+}
+
+model PersonEmailAddress {
+  id         String            @id @default(cuid())
+  personId   String
+  person     Person            @relation(fields: [personId], references: [id], onDelete: Cascade)
+  email      String            @unique @db.Citext
+  isPrimary  Boolean           @default(false)
+  type       PersonEmailType   @default(WORK)
+  status     PersonEmailStatus @default(UNVERIFIED)
+  verifiedAt DateTime?         @db.Timestamptz
+  createdAt  DateTime          @default(now()) @db.Timestamptz
+  updatedAt  DateTime          @updatedAt @db.Timestamptz
+
+  @@index([personId])
+  @@index([personId, isPrimary])
+  @@map("person_email_addresses")
 }
 
 model ContactList {
