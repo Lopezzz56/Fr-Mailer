@@ -138,7 +138,7 @@ export function NotificationsButton({ className }: { className?: string }) {
         <div
           role="dialog"
           aria-label="Actionable notifications"
-          className="absolute right-0 top-full mt-2 w-88 rounded-xl border border-line bg-surface p-1 shadow-pop animate-pop-in z-dropdown"
+          className="absolute right-0 top-full mt-2 w-[22rem] max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-surface p-1 shadow-pop animate-pop-in z-dropdown"
         >
           {/* Header */}
           <div className="flex items-center justify-between border-b border-line px-3.5 py-2.5">
@@ -164,7 +164,7 @@ export function NotificationsButton({ className }: { className?: string }) {
           </div>
 
           {/* List */}
-          <div className="max-h-84 overflow-y-auto divide-y divide-line/60">
+          <div className="max-h-[420px] overflow-y-auto divide-y divide-line/60">
             {isLoading ? (
               <div className="flex flex-col items-center justify-center py-8 text-center">
                 <p className="text-xs text-ink-muted">Checking notifications...</p>

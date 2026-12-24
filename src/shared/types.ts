@@ -743,6 +743,24 @@ export interface CampaignRecipientOverrideDto {
   createdAt: string;
 }
 
+export interface SequenceStepPreview {
+  stepIndex: number;
+  label: string;
+  templateId: string;
+  templateName: string;
+  templateVersion: number;
+  delayDays: number;
+  delayBusinessDaysOnly: boolean;
+  preferredTime?: string;
+  allowedDays?: number[];
+  subject: string;
+  html: string;
+  text: string;
+  attachments: string[];
+  missingFields: string[];
+  error?: string;
+}
+
 export interface ReviewRecipientSample {
   contactId: string;
   email: string;
@@ -752,10 +770,11 @@ export interface ReviewRecipientSample {
   missingFields: string[];
   templateId: string;
   templateName: string;
-  assignmentSource: "OVERRIDE" | "RULE" | "FALLBACK";
+  assignmentSource: "SEQUENCE" | "OVERRIDE" | "RULE" | "FALLBACK";
   assignmentReason: string;
   attachments?: string[];
   isCustom?: boolean;
+  sequencePreviews?: SequenceStepPreview[];
 }
 
 export interface TemplateBreakdownItem {
@@ -808,6 +827,17 @@ export interface CampaignReviewDto {
   sample: ReviewRecipientSample[];
   templateBreakdown: TemplateBreakdownItem[];
   rulesCount: number;
+  assignmentMode?: "SEQUENCE_ONLY" | "RULE_BASED";
+  sequenceSummary?: {
+    stepIndex: number;
+    label: string;
+    templateId: string;
+    templateName: string;
+    templateVersion: number;
+    delayDays: number;
+    delayBusinessDaysOnly: boolean;
+    purpose?: string;
+  }[];
   /** Fingerprint of the template content reviewed; approval must echo it back */
   contentHash: string;
 }

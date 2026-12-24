@@ -340,7 +340,8 @@ model Campaign {
   bodyHtml         String?
   bodyText         String?
   contentHash      String?
-  recipientDigests Json?
+  recipientDigests         Json?
+  approvedSequenceSnapshot Json?
 
   createdById           String?
   createdBy             User?     @relation("CampaignCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
@@ -413,7 +414,9 @@ model Send {
   attempts         Int            @default(0)
   lastError        String?
   claimedAt        DateTime?      @db.Timestamptz
-  sentAt           DateTime?      @db.Timestamptz
+  sentAt                 DateTime?      @db.Timestamptz
+  followUpScheduledAt    DateTime?      @db.Timestamptz
+  followUpRecoveryNeeded Boolean        @default(false)
   bouncedAt        DateTime?      @db.Timestamptz
   repliedAt        DateTime?      @db.Timestamptz
   unsubscribedAt   DateTime?      @db.Timestamptz

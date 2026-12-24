@@ -20,8 +20,15 @@ import { getTransport, messageIdDomain } from "./mailer.js";
 import { revalidateSendAuthority, resolveAndValidateCampaignSender } from "./sender-identity.js";
 import { unsubscribeHeaders, unsubscribeUrl, withFooter } from "./unsubscribe.js";
 
-import { selectTemplateForRecipient, type EligibleTemplate, type SelectionRule } from "./template-selection.js";
+import {
+  detectCampaignAssignmentMode,
+  resolveCampaignTemplateForStep,
+  type EligibleTemplate,
+  type SelectionRule,
+  type SequenceStepTemplateEntry,
+} from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
+import { buildApprovedSequenceSnapshot } from "./sequence-snapshot.js";
 import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
@@ -89,7 +96,7 @@ interface ReadyRecipient {
   templateVersion: number;
   attachments: StoredTemplateAttachment[];
   templateName: string;
-  assignmentSource: "OVERRIDE" | "RULE" | "FALLBACK";
+  assignmentSource: "SEQUENCE" | "OVERRIDE" | "RULE" | "FALLBACK";
   assignmentReason: string;
   isCustom?: boolean;
 }
@@ -143,8 +150,28 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     const errs = validateTemplate({ subject: t.subject, bodyHtml: t.bodyHtml, bodyText: t.bodyText });
     for (const e of errs) templateErrors.push(`[${t.name}] ${e}`);
   }
-  // Stage B safeguard: validate EVERY configured sequenceSteps[0..N] template mapping,
-  // even if a step's template is not listed in campaign_templates.
+  // Stage B safeguard: validate sequence structure (contiguity, duplicates, Step 0 presence)
+  // AND validate EVERY configured sequenceSteps[0..N] template mapping.
+  if (campaign.sequenceSteps.length > 0) {
+    const seenIndexes = new Set<number>();
+    const sortedSteps = [...campaign.sequenceSteps].sort((a, b) => a.stepIndex - b.stepIndex);
+    for (const st of sortedSteps) {
+      if (seenIndexes.has(st.stepIndex)) {
+        templateErrors.push(`[Sequence] Duplicate sequence step index ${st.stepIndex}.`);
+      }
+      seenIndexes.add(st.stepIndex);
+    }
+    if (!seenIndexes.has(0)) {
+      templateErrors.push("[Sequence] Missing Step 0 (main template) in sequence configuration.");
+    } else {
+      for (let expected = 0; expected < seenIndexes.size; expected++) {
+        if (!seenIndexes.has(expected)) {
+          templateErrors.push(`[Sequence] Sequence gap detected: Step ${expected} is missing.`);
+          break;
+        }
+      }
+    }
+  }
   for (const st of campaign.sequenceSteps) {
     if (!st.template) {
       templateErrors.push(`[Step ${st.stepIndex}] Missing template mapping for sequence step ${st.stepIndex}.`);
@@ -205,40 +232,68 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     enqueueContactVerification(staleOrUnverified);
   }
 
-  // When an explicit Step 0 sequence mapping exists and no targeting rules are configured,
-  // use the Step 0 template as the default/fallback for Step 0 sends instead of an unrelated
-  // template marked isFallback in campaign_templates (prevents sending a later follow-up as Step 0).
-  const step0 = campaign.sequenceSteps.find((s) => s.stepIndex === 0);
-  const useExplicitStep0 = Boolean(step0 && rules.length === 0);
-  const effectiveEligibleTemplates: EligibleTemplate[] = useExplicitStep0 && step0
-    ? [
-        ...eligibleTemplates.map((t) => ({ ...t, isFallback: t.id === step0.templateId })),
-        ...(eligibleTemplates.some((t) => t.id === step0.templateId)
-          ? []
-          : [
-              {
-                id: step0.template.id,
-                name: step0.template.name,
-                subject: step0.template.subject,
-                bodyHtml: step0.template.bodyHtml,
-                bodyText: step0.template.bodyText,
-                version: step0.template.version,
-                attachments: storedAttachments(step0.template.attachments),
-                isFallback: true,
-              },
-            ]),
-      ]
-    : eligibleTemplates;
+  const assignmentMode = detectCampaignAssignmentMode(rules);
+  const sequenceStepEntries: SequenceStepTemplateEntry[] = campaign.sequenceSteps.map((st) => ({
+    stepIndex: st.stepIndex,
+    templateId: st.templateId,
+    template: st.template
+      ? {
+          id: st.template.id,
+          name: st.template.name,
+          subject: st.template.subject,
+          bodyHtml: st.template.bodyHtml,
+          bodyText: st.template.bodyText,
+          version: st.template.version,
+          attachments: storedAttachments(st.template.attachments),
+          isFallback: false,
+        }
+      : null,
+    purpose: st.purpose,
+    delayDays: st.delayDays,
+    delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+  }));
 
-  const selectionContext = {
-    templates: effectiveEligibleTemplates,
-    rules,
-    overrides: overridesMap,
-    defaultTemplateId: useExplicitStep0 && step0 ? step0.templateId : campaign.templateId,
+  const defaultTemplateEntry: EligibleTemplate = {
+    id: campaign.template.id,
+    name: campaign.template.name,
+    subject: campaign.template.subject,
+    bodyHtml: campaign.template.bodyHtml,
+    bodyText: campaign.template.bodyText,
+    version: campaign.template.version,
+    attachments: storedAttachments(campaign.template.attachments),
+    isFallback: true,
   };
 
+  const step0Entry = sequenceStepEntries.find((s) => s.stepIndex === 0);
+  const sequenceSummary = sequenceStepEntries.length > 0
+    ? sequenceStepEntries.map((st) => ({
+        stepIndex: st.stepIndex,
+        label: st.stepIndex === 0 ? "Main template (Step 0)" : `Follow-up ${st.stepIndex}`,
+        templateId: st.templateId,
+        templateName: st.template?.name ?? "Missing template",
+        templateVersion: st.template?.version ?? 0,
+        delayDays: st.delayDays ?? 0,
+        delayBusinessDaysOnly: st.delayBusinessDaysOnly ?? true,
+        purpose: st.purpose,
+      }))
+    : [
+        {
+          stepIndex: 0,
+          label: "Main template (Step 0)",
+          templateId: defaultTemplateEntry.id,
+          templateName: defaultTemplateEntry.name,
+          templateVersion: defaultTemplateEntry.version,
+          delayDays: 0,
+          delayBusinessDaysOnly: true,
+          purpose: "Initial Outreach",
+        },
+      ];
+
   const countsByTemplate = new Map<string, number>();
-  for (const t of effectiveEligibleTemplates) countsByTemplate.set(t.id, 0);
+  for (const t of eligibleTemplates) countsByTemplate.set(t.id, 0);
+  if (step0Entry?.template && !countsByTemplate.has(step0Entry.template.id)) {
+    countsByTemplate.set(step0Entry.template.id, 0);
+  }
 
   const work: ReviewWork = {
     review: {
@@ -255,6 +310,8 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       sample: [],
       templateBreakdown: [],
       rulesCount: rules.length,
+      assignmentMode,
+      sequenceSummary,
       contentHash: multiTemplateContentHash(eligibleTemplates, rules, campaign.recipientOverrides.length),
     },
     ready: [],
@@ -304,8 +361,16 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       work.review.issueCount++;
     }
 
-    const selection = selectTemplateForRecipient(
-      {
+    const selection = resolveCampaignTemplateForStep({
+      mode: assignmentMode,
+      sequenceStep: 0,
+      defaultTemplateId: campaign.templateId,
+      defaultTemplate: defaultTemplateEntry,
+      eligibleTemplates,
+      sequenceSteps: sequenceStepEntries,
+      rules,
+      overrides: overridesMap,
+      recipient: {
         id: contact.id,
         email: contact.email,
         firstName: contact.firstName,
@@ -323,8 +388,7 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
             ? (contact.customFields as Record<string, string>)
             : {},
       },
-      selectionContext
-    );
+    });
 
     const customOverride = customOverridesMap.get(contact.id);
     let rendered: ReturnType<typeof renderEmail>;
@@ -422,10 +486,33 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       ),
     })),
   ].sort((a, b) => a.email.localeCompare(b.email));
+  // P0 #4: Fold the COMPLETE sequence configuration (step indices, template IDs/versions/content,
+  // attachments, subject mode, delays) and scheduleConfig (windows, timezone, endDate) into contentHash
+  // so ANY change after review invalidates stale approval and requires re-review.
+  const sequenceFingerprint = [...campaign.sequenceSteps]
+    .sort((a, b) => a.stepIndex - b.stepIndex)
+    .map((st) => ({
+      stepIndex: st.stepIndex,
+      templateId: st.templateId,
+      templateVersion: st.template?.version ?? null,
+      subject: st.template?.subject ?? null,
+      bodyHtml: st.template?.bodyHtml ?? null,
+      bodyText: st.template?.bodyText ?? null,
+      attachments: storedAttachments(st.template?.attachments)
+        .map((a) => `${a.id}:${a.size}:${a.name}`)
+        .sort(),
+      subjectMode: st.subjectMode,
+      customSubject: st.customSubject,
+      delayDays: st.delayDays,
+      delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+    }));
+
   work.review.contentHash = hashString(
     JSON.stringify({
       base: work.review.contentHash,
       purpose: campaign.outreachType,
+      sequence: sequenceFingerprint,
+      scheduleConfig: campaign.scheduleConfig ?? null,
       recipients: perRecipientPairs,
     })
   );
@@ -436,20 +523,129 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     isFallback: Boolean(t.isFallback),
   }));
 
-  work.review.sample = work.ready.slice(0, sampleSize).map((r) => ({
-    contactId: r.contactId,
-    email: r.email,
-    subject: r.rendered.subject,
-    html: r.rendered.html,
-    text: r.rendered.text,
-    missingFields: [],
-    templateId: r.templateId,
-    templateName: r.templateName,
-    assignmentSource: r.assignmentSource,
-    assignmentReason: r.assignmentReason,
-    attachments: r.attachments.map(({ name }) => name),
-    isCustom: r.isCustom,
-  }));
+  const scheduleCfgRaw =
+    campaign.scheduleConfig && typeof campaign.scheduleConfig === "object"
+      ? (campaign.scheduleConfig as { steps?: { stepIndex: number; delayDays?: number; delayBusinessDaysOnly?: boolean; preferredTime?: string; allowedDays?: number[] }[] })
+      : null;
+  const scheduleStepMap = new Map((scheduleCfgRaw?.steps ?? []).map((s) => [s.stepIndex, s]));
+  const contactById = new Map(members.map((m) => [m.contact.id, m.contact]));
+
+  const buildSequencePreviews = (contactId: string, step0Subject: string, step0Html: string, step0Text: string, step0TemplateId: string, step0TemplateName: string, step0TemplateVersion: number, step0Attachments: string[]) => {
+    const contact = contactById.get(contactId);
+    const mergeData = contact ? contactMergeData(contact) : {};
+    if (campaign.sequenceSteps.length === 0) {
+      return [
+        {
+          stepIndex: 0,
+          label: "Main email",
+          templateId: step0TemplateId,
+          templateName: step0TemplateName,
+          templateVersion: step0TemplateVersion,
+          delayDays: 0,
+          delayBusinessDaysOnly: true,
+          subject: step0Subject,
+          html: step0Html,
+          text: step0Text,
+          attachments: step0Attachments,
+          missingFields: [],
+        },
+      ];
+    }
+
+    const sorted = [...campaign.sequenceSteps].sort((a, b) => a.stepIndex - b.stepIndex);
+    let prevSubject = step0Subject;
+    return sorted.map((st) => {
+      const schedStep = scheduleStepMap.get(st.stepIndex);
+      if (st.stepIndex === 0) {
+        return {
+          stepIndex: 0,
+          label: "Main email",
+          templateId: step0TemplateId,
+          templateName: step0TemplateName,
+          templateVersion: step0TemplateVersion,
+          delayDays: 0,
+          delayBusinessDaysOnly: true,
+          subject: step0Subject,
+          html: step0Html,
+          text: step0Text,
+          attachments: step0Attachments,
+          missingFields: [],
+        };
+      }
+      if (!st.template) {
+        return {
+          stepIndex: st.stepIndex,
+          label: `Follow-up ${st.stepIndex}`,
+          templateId: st.templateId,
+          templateName: "Missing template",
+          templateVersion: 0,
+          delayDays: schedStep?.delayDays ?? st.delayDays,
+          delayBusinessDaysOnly: schedStep?.delayBusinessDaysOnly ?? st.delayBusinessDaysOnly,
+          preferredTime: schedStep?.preferredTime,
+          allowedDays: schedStep?.allowedDays,
+          subject: "",
+          html: "",
+          text: "",
+          attachments: [],
+          missingFields: [],
+          error: `Missing template '${st.templateId}' for Step ${st.stepIndex}.`,
+        };
+      }
+      const rawSubject =
+        st.subjectMode === "THREADED"
+          ? (/^re:\s*/i.test(prevSubject.trim()) ? prevSubject.trim() : `Re: ${prevSubject.trim()}`)
+          : (st.customSubject || st.template.subject);
+      const renderedStep = renderEmail(
+        { subject: rawSubject, bodyHtml: st.template.bodyHtml, bodyText: st.template.bodyText },
+        mergeData
+      );
+      prevSubject = renderedStep.subject;
+      return {
+        stepIndex: st.stepIndex,
+        label: `Follow-up ${st.stepIndex}`,
+        templateId: st.template.id,
+        templateName: st.template.name,
+        templateVersion: st.template.version,
+        delayDays: schedStep?.delayDays ?? st.delayDays,
+        delayBusinessDaysOnly: schedStep?.delayBusinessDaysOnly ?? st.delayBusinessDaysOnly,
+        preferredTime: schedStep?.preferredTime,
+        allowedDays: schedStep?.allowedDays,
+        subject: renderedStep.subject,
+        html: renderedStep.html,
+        text: renderedStep.text,
+        attachments: storedAttachments(st.template.attachments).map(({ name }) => name),
+        missingFields: renderedStep.missingFields,
+      };
+    });
+  };
+
+  work.review.sample = work.ready.slice(0, sampleSize).map((r) => {
+    const attachmentNames = r.attachments.map(({ name }) => name);
+    return {
+      contactId: r.contactId,
+      email: r.email,
+      subject: r.rendered.subject,
+      html: r.rendered.html,
+      text: r.rendered.text,
+      missingFields: [],
+      templateId: r.templateId,
+      templateName: r.templateName,
+      assignmentSource: r.assignmentSource,
+      assignmentReason: r.assignmentReason,
+      attachments: attachmentNames,
+      isCustom: r.isCustom,
+      sequencePreviews: buildSequencePreviews(
+        r.contactId,
+        r.rendered.subject,
+        r.rendered.html,
+        r.rendered.text,
+        r.templateId,
+        r.templateName,
+        r.templateVersion,
+        attachmentNames
+      ),
+    };
+  });
 
   // Show at least one problem recipient's render when nobody is ready
   if (!work.review.sample.length && members[0]) {
@@ -924,6 +1120,18 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
         throw AppError.badRequest("NOT_READY", "All recipients were excluded by screening or validation.");
       }
 
+      const approvedAt = new Date();
+      const approvedSequenceSnapshot =
+        campaign.sequenceSteps.length > 0
+          ? buildApprovedSequenceSnapshot({
+              approvalHash: work.review.contentHash,
+              approvedAt,
+              scheduleConfig: campaign.scheduleConfig,
+              sequenceSteps: campaign.sequenceSteps,
+              storedAttachmentsFn: storedAttachments,
+            })
+          : null;
+
       await transition(
         tx,
         id,
@@ -932,12 +1140,15 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           status: "APPROVED",
           approvedById: user.id,
           approvalRole: user.role,
-          approvedAt: new Date(),
+          approvedAt,
           subject: campaign.template.subject,
           bodyHtml: campaign.template.bodyHtml,
           bodyText: campaign.template.bodyText,
           contentHash: work.review.contentHash,
           recipientDigests: recipientDigests as unknown as Prisma.InputJsonValue,
+          ...(approvedSequenceSnapshot
+            ? { approvedSequenceSnapshot: approvedSequenceSnapshot as unknown as Prisma.InputJsonValue }
+            : {}),
         },
         "This campaign isn't waiting for approval."
       );
@@ -1552,54 +1763,86 @@ export async function sendTest(
     attachments?: StoredTemplateAttachment[];
   } = eligibleTemplates[0]!;
   let assignmentExplanation = "Default template";
-  let assignmentSource: "RULE" | "OVERRIDE" | "FALLBACK" = "FALLBACK";
+  let assignmentSource: "SEQUENCE" | "RULE" | "OVERRIDE" | "FALLBACK" = "SEQUENCE";
 
-  if (membership?.contact) {
-    const selection = selectTemplateForRecipient(
-      {
-        id: membership.contact.id,
-        email: membership.contact.email,
-        firstName: membership.contact.firstName,
-        lastName: membership.contact.lastName,
-        company: membership.contact.company,
-        title: membership.contact.title,
-        hotelSegment: membership.contact.hotelSegment,
-        hotelSegmentConfidence: membership.contact.hotelSegmentConfidence,
-        hotelSegmentStatus: membership.contact.hotelSegmentStatus,
-        contactPersona: membership.contact.contactPersona,
-        contactPersonaConfidence: membership.contact.contactPersonaConfidence,
-        contactPersonaStatus: membership.contact.contactPersonaStatus,
-        customFields:
-          typeof membership.contact.customFields === "object" && membership.contact.customFields !== null
-            ? (membership.contact.customFields as Record<string, string>)
-            : {},
-      },
-      {
-        templates: eligibleTemplates,
-        rules: campaign.rules.map((r) => ({
-          id: r.id,
-          templateId: r.templateId,
-          priority: r.priority,
-          hotelSegment: r.hotelSegment,
-          contactPersona: r.contactPersona,
-          requiresVerified: r.requiresVerified,
-          minConfidence: r.minConfidence,
-          city: r.city,
-          description: r.description,
-        })),
-        overrides: new Map(
-          campaign.recipientOverrides.map((o) => [
-            o.contactId,
-            { contactId: o.contactId, templateId: o.templateId, reason: o.reason },
-          ])
-        ),
-        defaultTemplateId: campaign.templateId,
-      }
-    );
-    selectedTemplate = selection.template;
-    assignmentExplanation = selection.explanation;
-    assignmentSource = selection.assignmentSource;
-  }
+  const testSequenceSteps: SequenceStepTemplateEntry[] = campaign.sequenceSteps.map((st) => ({
+    stepIndex: st.stepIndex,
+    templateId: st.templateId,
+    template: st.template
+      ? {
+          id: st.template.id,
+          name: st.template.name,
+          subject: st.template.subject,
+          bodyHtml: st.template.bodyHtml,
+          bodyText: st.template.bodyText,
+          version: st.template.version,
+          attachments: storedAttachments(st.template.attachments),
+          isFallback: false,
+        }
+      : null,
+    purpose: st.purpose,
+    delayDays: st.delayDays,
+    delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+  }));
+
+  const testDefaultTemplate: EligibleTemplate = {
+    id: campaign.template.id,
+    name: campaign.template.name,
+    subject: campaign.subject || campaign.template.subject,
+    bodyHtml: campaign.bodyHtml || campaign.template.bodyHtml,
+    bodyText: campaign.bodyText || campaign.template.bodyText,
+    version: campaign.template.version,
+    attachments: storedAttachments(campaign.template.attachments),
+    isFallback: true,
+  };
+
+  const testSelection = resolveCampaignTemplateForStep({
+    sequenceStep: 0,
+    defaultTemplateId: campaign.templateId,
+    defaultTemplate: testDefaultTemplate,
+    eligibleTemplates,
+    sequenceSteps: testSequenceSteps,
+    rules: campaign.rules.map((r) => ({
+      id: r.id,
+      templateId: r.templateId,
+      priority: r.priority,
+      hotelSegment: r.hotelSegment,
+      contactPersona: r.contactPersona,
+      requiresVerified: r.requiresVerified,
+      minConfidence: r.minConfidence,
+      city: r.city,
+      description: r.description,
+    })),
+    overrides: new Map(
+      campaign.recipientOverrides.map((o) => [
+        o.contactId,
+        { contactId: o.contactId, templateId: o.templateId, reason: o.reason },
+      ])
+    ),
+    recipient: membership?.contact
+      ? {
+          id: membership.contact.id,
+          email: membership.contact.email,
+          firstName: membership.contact.firstName,
+          lastName: membership.contact.lastName,
+          company: membership.contact.company,
+          title: membership.contact.title,
+          hotelSegment: membership.contact.hotelSegment,
+          hotelSegmentConfidence: membership.contact.hotelSegmentConfidence,
+          hotelSegmentStatus: membership.contact.hotelSegmentStatus,
+          contactPersona: membership.contact.contactPersona,
+          contactPersonaConfidence: membership.contact.contactPersonaConfidence,
+          contactPersonaStatus: membership.contact.contactPersonaStatus,
+          customFields:
+            typeof membership.contact.customFields === "object" && membership.contact.customFields !== null
+              ? (membership.contact.customFields as Record<string, string>)
+              : {},
+        }
+      : null,
+  });
+  selectedTemplate = testSelection.template;
+  assignmentExplanation = testSelection.explanation;
+  assignmentSource = testSelection.assignmentSource;
 
   const parts: TemplateParts = {
     subject: selectedTemplate.subject,

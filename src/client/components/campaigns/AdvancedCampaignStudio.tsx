@@ -2263,41 +2263,82 @@ export function AdvancedCampaignStudio({
                 tone={sim.missingFields.length ? "warning" : "default"}
               />
               <Stat
-                label="Eligible Templates"
-                value={num(selectedTemplates.length)}
+                label={rules.length === 0 ? "Sequence Steps" : "Eligible Templates"}
+                value={num(rules.length === 0 ? sequenceSteps.length : selectedTemplates.length)}
               />
             </div>
 
-            {/* Template Distribution Breakdown Cards */}
-            {sim.templateBreakdown && sim.templateBreakdown.length > 0 && (
+            {/* Campaign sequence (default) OR rule-based recipient assignment (legacy) */}
+            {rules.length === 0 ? (
               <div className="rounded-lg border border-line bg-surface-muted/30 p-4">
-                <div className="flex items-center gap-2 mb-3 text-[13px] font-medium text-ink">
-                  <Split className="h-4 w-4 text-brand" />
-                  <span>Template Distribution Matrix</span>
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <div className="flex items-center gap-2 text-[13px] font-medium text-ink">
+                    <CheckCircle2 className="h-4 w-4 text-brand" />
+                    <span>Campaign sequence ({plural(sequenceSteps.length, "step")})</span>
+                  </div>
+                  <Badge tone="neutral">All eligible recipients follow this sequence</Badge>
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {sim.templateBreakdown.map((tb) => {
-                    const pct = Math.round((tb.count / Math.max(1, sim.ready)) * 100);
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {sequenceSteps.map((st) => {
+                    const tpl = selectedTemplates.find((t) => t.templateId === st.templateId)
+                      ?? templatesQuery.data?.data.find((t) => t.id === st.templateId);
                     return (
                       <div
-                        key={tb.templateId}
+                        key={st.stepIndex}
                         className="flex flex-col justify-between rounded-md border border-line bg-surface p-3 text-xs"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-ink truncate" title={tb.templateName}>
-                            {tb.templateName}
-                            {tb.isFallback ? " (Fallback)" : ""}
+                          <span className="font-semibold text-ink truncate">
+                            {st.stepIndex === 0 ? "Main template (Step 0)" : `Follow-up ${st.stepIndex}`}
                           </span>
-                          <Badge tone={tb.isFallback ? "neutral" : "brand"}>{pct}%</Badge>
+                          <Badge tone={st.stepIndex === 0 ? "brand" : "neutral"}>
+                            {st.stepIndex === 0
+                              ? "Day 0"
+                              : `+${st.delayDays} ${st.delayBusinessDaysOnly ? "bus." : "cal."} day${st.delayDays === 1 ? "" : "s"}`}
+                          </Badge>
                         </div>
-                        <div className="mt-2 flex items-center justify-between text-ink-subtle">
-                          <span>{plural(tb.count, "recipient")}</span>
-                        </div>
+                        <p className="mt-1.5 font-medium text-ink-muted truncate" title={tpl?.name ?? st.templateId}>
+                          {tpl?.name ?? "Missing template"}
+                        </p>
                       </div>
                     );
                   })}
                 </div>
               </div>
+            ) : (
+              sim.templateBreakdown && sim.templateBreakdown.length > 0 && (
+                <div className="rounded-lg border border-line bg-surface-muted/30 p-4">
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-ink">
+                      <Split className="h-4 w-4 text-brand" />
+                      <span>Rule-based recipient assignment</span>
+                    </div>
+                    <Badge tone="info">Legacy rule mode</Badge>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {sim.templateBreakdown.map((tb) => {
+                      const pct = Math.round((tb.count / Math.max(1, sim.ready)) * 100);
+                      return (
+                        <div
+                          key={tb.templateId}
+                          className="flex flex-col justify-between rounded-md border border-line bg-surface p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-ink truncate" title={tb.templateName}>
+                              {tb.templateName}
+                              {tb.isFallback ? " (Fallback)" : ""}
+                            </span>
+                            <Badge tone={tb.isFallback ? "neutral" : "brand"}>{pct}%</Badge>
+                          </div>
+                          <div className="mt-2 flex items-center justify-between text-ink-subtle">
+                            <span>{plural(tb.count, "recipient")}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )
             )}
 
             {/* Missing Info Warning & Breakdown */}

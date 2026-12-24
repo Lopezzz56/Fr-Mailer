@@ -17,6 +17,7 @@ import {
   type MailboxCycleStats,
 } from "./send-worker.js";
 import { anyInboxDue, checkAllInboxes } from "./inbox-monitor.js";
+import { recoverUnscheduledFollowUps } from "./sequence-service.js";
 
 // Must stay safely below the function's maxDuration (vercel.json: 300s) with room for SMTP handoff & cleanup
 export const EXECUTION_BUDGET_MS = 240_000;
@@ -31,6 +32,7 @@ export interface SenderCycleResult {
   totalSent: number;
   handled: number;
   inboxChecked: boolean;
+  followUpsRecovered?: number;
   durationMs: number;
   mailboxes: MailboxCycleStats[];
 }
@@ -53,6 +55,29 @@ export async function runSenderCycle(budgetMs = EXECUTION_BUDGET_MS): Promise<Se
   }
 
   try {
+    // Recover any SENT messages whose follow-up scheduling failed after SMTP success (only under global lease).
+    let followUpsRecovered = 0;
+    try {
+      const rec = await recoverUnscheduledFollowUps(50);
+      followUpsRecovered = rec.recovered;
+      if (rec.failed > 0) {
+        console.warn(
+          "[background] follow-up recovery had partial failures",
+          JSON.stringify({
+            scanned: rec.scanned,
+            recovered: rec.recovered,
+            failed: rec.failed,
+            errors: rec.errors.slice(0, 5),
+          })
+        );
+      }
+    } catch (err) {
+      console.warn(
+        "[background] follow-up recovery failed; continuing sender cycle",
+        JSON.stringify({ error: err instanceof Error ? err.message : String(err) })
+      );
+    }
+
     let inboxChecked = false;
     if (await anyInboxDue()) {
       await checkAllInboxes(true);
@@ -66,6 +91,7 @@ export async function runSenderCycle(budgetMs = EXECUTION_BUDGET_MS): Promise<Se
       totalSent: result.totalSent,
       handled: result.handled,
       inboxChecked,
+      followUpsRecovered,
       durationMs: Date.now() - startedAt,
       mailboxes: result.mailboxes,
     };

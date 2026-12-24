@@ -619,8 +619,14 @@ export async function runImport(args: {
     const batch = await prisma.contact.findMany({ where: { email: { in: emails.slice(i, i + 1000) } } });
     for (const c of batch) existing.set(c.email.toLowerCase(), c);
   }
+  const now = new Date();
   const suppressedInFile = emails.length
-    ? await prisma.suppressionEntry.count({ where: { email: { in: emails } } })
+    ? await prisma.suppressionEntry.count({
+        where: {
+          email: { in: emails },
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        },
+      })
     : 0;
 
   let created = 0;

@@ -766,7 +766,22 @@ export function CampaignDetailPage() {
         <Tabs tabs={tabs} active={tabs.some((t) => t.key === tab) ? tab : tabs[0]!.key} onChange={setTab} />
 
         {tab === "review" && preApproval && (
-          review.isPending ? <PageLoader label="Checking recipients" /> : review.isError ? <ErrorState error={review.error} onRetry={() => review.refetch()} /> : <ReviewPanel review={review.data.data} fromLine={fromLine} mailboxId={c.mailboxId} campaignId={c.id} />
+          review.isPending ? (
+            <PageLoader label="Checking recipients" />
+          ) : review.isError ? (
+            <ErrorState error={review.error} onRetry={() => review.refetch()} />
+          ) : (
+            <ReviewPanel
+              review={review.data.data}
+              campaignName={c.name}
+              fromLine={fromLine}
+              replyTo={c.replyTo ?? c.fromEmail ?? undefined}
+              initialSendAt={c.scheduleConfig?.initialSendAt ?? null}
+              timezone={c.scheduleConfig?.timezone ?? "Asia/Kolkata"}
+              mailboxId={c.mailboxId}
+              campaignId={c.id}
+            />
+          )
         )}
 
         {tab === "templates" && (

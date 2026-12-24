@@ -69,7 +69,7 @@ export function errorHandler(err: Error, req: Request, res: Response, _next: Nex
   }
 
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
-    if (["P1001", "P1002", "P1017", "P2024"].includes(err.code)) {
+    if (["P1001", "P1002", "P1017", "P2024", "P2028"].includes(err.code)) {
       console.error(`[ERROR] ${req.method} ${req.path}: database unavailable (${err.code})`);
       return send(res, 503, "DATABASE_UNAVAILABLE", "The service can't reach its database right now. Please try again shortly.");
     }
