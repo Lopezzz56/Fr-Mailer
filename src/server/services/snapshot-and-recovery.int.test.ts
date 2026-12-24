@@ -114,6 +114,7 @@ describe("P0 — Immutable Approved Sequence Snapshot & Follow-up Recovery (Post
         status: "SENT",
         sentAt: new Date("2026-12-24T04:30:00.000Z"),
         followUpScheduledAt: null, // Simulate crash/DB error right after SMTP success!
+        followUpRecoveryNeeded: true,
         messageId: "<s0@snap.test>",
         templateId: t0.id,
         templateVersion: 1,
@@ -201,5 +202,60 @@ describe("P0 — Immutable Approved Sequence Snapshot & Follow-up Recovery (Post
 
     const refreshedS0 = await prisma.send.findUniqueOrThrow({ where: { id: s0.id } });
     expect(refreshedS0.followUpScheduledAt).not.toBeNull();
+    expect(refreshedS0.followUpRecoveryNeeded).toBe(false);
+  });
+
+  it("ignores historical SENT rows (followUpRecoveryNeeded=false) and PAUSED/COMPLETED campaigns", async () => {
+    const { campaign, s0 } = await seedSnapshotFixture(true);
+
+    // Case A: Historical row (followUpRecoveryNeeded=false) on SENDING campaign
+    await prisma.send.update({ where: { id: s0.id }, data: { followUpRecoveryNeeded: false } });
+    const rHist = await recoverUnscheduledFollowUps(20);
+    expect(rHist.scanned).toBe(0);
+    expect(await prisma.send.count({ where: { campaignId: campaign.id, stepIndex: 1 } })).toBe(0);
+
+    // Case B: New interrupted row on PAUSED campaign
+    await prisma.send.update({ where: { id: s0.id }, data: { followUpRecoveryNeeded: true } });
+    await prisma.campaign.update({ where: { id: campaign.id }, data: { status: "PAUSED" } });
+    const rPaused = await recoverUnscheduledFollowUps(20);
+    expect(rPaused.scanned).toBe(0);
+
+    // Case C: New interrupted row on COMPLETED campaign
+    await prisma.campaign.update({ where: { id: campaign.id }, data: { status: "COMPLETED" } });
+    const rCompleted = await recoverUnscheduledFollowUps(20);
+    expect(rCompleted.scanned).toBe(0);
+  });
+
+  it("stops endless retries on permanent SEQUENCE_GAP without falsely setting followUpScheduledAt", async () => {
+    const { t1, campaign, s0 } = await seedSnapshotFixture(false);
+    // Create a gap: Step 0 exists, Step 1 deleted, Step 2 exists
+    await prisma.campaignSequenceStep.delete({
+      where: { campaignId_stepIndex: { campaignId: campaign.id, stepIndex: 1 } },
+    });
+    await prisma.campaignSequenceStep.create({
+      data: {
+        campaignId: campaign.id,
+        stepIndex: 2,
+        purpose: "Follow-up 2",
+        delayDays: 3,
+        delayBusinessDaysOnly: true,
+        subjectMode: "THREADED",
+        templateId: t1.id,
+      },
+    });
+
+    const res = await recoverUnscheduledFollowUps(20);
+    expect(res.scanned).toBe(1);
+    expect(res.failed).toBe(1);
+    expect(res.recovered).toBe(0);
+
+    const refreshed = await prisma.send.findUniqueOrThrow({ where: { id: s0.id } });
+    expect(refreshed.followUpScheduledAt).toBeNull();
+    expect(refreshed.followUpRecoveryNeeded).toBe(false);
+    expect(refreshed.lastError).toMatch(/manual review required/i);
+
+    // Next recovery pass must NOT retry the permanently failed row
+    const res2 = await recoverUnscheduledFollowUps(20);
+    expect(res2.scanned).toBe(0);
   });
 });

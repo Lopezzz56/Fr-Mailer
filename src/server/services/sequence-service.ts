@@ -148,7 +148,7 @@ export async function onStepSent(
   const markScheduled = async (client: Tx | typeof prisma) => {
     await client.send.updateMany?.({
       where: { id: send.id, followUpScheduledAt: null },
-      data: { followUpScheduledAt: new Date() },
+      data: { followUpScheduledAt: new Date(), followUpRecoveryNeeded: false },
     });
   };
 
@@ -374,7 +374,8 @@ export async function recoverUnscheduledFollowUps(limit = 50): Promise<{
       status: "SENT",
       sentAt: { not: null },
       followUpScheduledAt: null,
-      campaign: { status: { in: ["SENDING", "PAUSED", "COMPLETED"] } },
+      followUpRecoveryNeeded: true,
+      campaign: { status: "SENDING" },
     },
     orderBy: { sentAt: "asc" },
     take: limit,
@@ -394,16 +395,28 @@ export async function recoverUnscheduledFollowUps(limit = 50): Promise<{
     } catch (err) {
       // Safe under concurrent recovery workers: P2002 means another worker won the unique upsert race.
       const code = (err as { code?: string })?.code;
+      const message = err instanceof Error ? err.message : String(err);
       if (code === "P2002") {
         await prisma.send.updateMany({
           where: { id: row.id, followUpScheduledAt: null },
-          data: { followUpScheduledAt: new Date() },
+          data: { followUpScheduledAt: new Date(), followUpRecoveryNeeded: false },
         });
         recovered++;
         continue;
       }
+      // Permanent non-retryable configuration errors (e.g. SEQUENCE_GAP): stop endless retry loop
+      // WITHOUT falsely setting followUpScheduledAt.
+      if (err instanceof AppError && err.code === "SEQUENCE_GAP") {
+        await prisma.send.updateMany({
+          where: { id: row.id, followUpScheduledAt: null },
+          data: {
+            followUpRecoveryNeeded: false,
+            lastError: `Follow-up recovery halted (manual review required): ${message.slice(0, 500)}`,
+          },
+        });
+      }
       failed++;
-      errors.push({ sendId: row.id, error: err instanceof Error ? err.message : String(err) });
+      errors.push({ sendId: row.id, error: message });
     }
   }
 

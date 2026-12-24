@@ -421,7 +421,8 @@ export async function hasQueuedWork(): Promise<boolean> {
       status: "SENT",
       sentAt: { not: null },
       followUpScheduledAt: null,
-      campaign: { status: { in: ["SENDING", "PAUSED", "COMPLETED"] } },
+      followUpRecoveryNeeded: true,
+      campaign: { status: "SENDING" },
     },
     select: { id: true },
   });
@@ -441,13 +442,14 @@ export async function hasEligiblePendingWork(
 ): Promise<boolean> {
   if (liveSendingBlocker()) return false;
 
-  // Check for durable follow-up recovery work even if no ordinary queued sends are waiting.
+  // Check for durable follow-up recovery work on SENDING campaigns only (ignores historical rows).
   const needsRecovery = await prisma.send.findFirst({
     where: {
       status: "SENT",
       sentAt: { not: null },
       followUpScheduledAt: null,
-      campaign: { status: { in: ["SENDING", "PAUSED", "COMPLETED"] } },
+      followUpRecoveryNeeded: true,
+      campaign: { status: "SENDING" },
     },
     select: { id: true },
   });
@@ -1023,6 +1025,7 @@ export async function sendOneDetailed(campaign: {
     data: {
       status: "SENT",
       sentAt: new Date(),
+      followUpRecoveryNeeded: true,
       lastError: null,
       mailboxId: senderSnapshot.mailboxId,
       sentByUserId: senderSnapshot.sentByUserId,
