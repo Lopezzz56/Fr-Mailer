@@ -14,6 +14,7 @@ import {
 import { revalidateSendAuthority } from "./sender-identity.js";
 import { storedAttachments } from "./template-storage.js";
 import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
+import { isMeetingBooked } from "./conversation-service.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
 import {
@@ -201,12 +202,40 @@ export async function onStepSent(
     return;
   }
 
-  // 3. Re-verify eligibility before scheduling next step
+  // 3. Re-verify eligibility (suppression + booked meeting) before scheduling next step
   const suppression = await db.suppressionEntry.findUnique({ where: { email: send.email } });
   if (suppression && (!suppression.expiresAt || suppression.expiresAt > new Date())) {
     await db.campaignRecipientState.updateMany({
       where: { campaignId: send.campaignId, email: send.email },
       data: { state: "SUPPRESSED", cancelledReason: "Suppression detected before next step", nextActionAt: null },
+    });
+    await markScheduled(db);
+    return;
+  }
+
+  const bookedConv = await db.conversation?.findUnique?.({
+    where: {
+      campaignId_recipientEmail: {
+        campaignId: send.campaignId,
+        recipientEmail: send.email.toLowerCase(),
+      },
+    },
+    select: { status: true, meetingStatus: true, meetingAt: true },
+  });
+  if (isMeetingBooked(bookedConv)) {
+    await db.campaignRecipientState.updateMany({
+      where: {
+        campaignId: send.campaignId,
+        email: send.email,
+        state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+      },
+      data: {
+        state: "CANCELLED",
+        pausedReason: "Meeting booked — follow-up stopped",
+        cancelledReason: "Meeting booked",
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
     });
     await markScheduled(db);
     return;
@@ -251,6 +280,7 @@ export async function onStepSent(
         lastMessageId: send.messageId,
       },
     });
+    await markScheduled(db);
     return;
   }
 

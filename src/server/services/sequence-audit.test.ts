@@ -25,6 +25,7 @@ import * as senderIdentity from "./sender-identity.js";
 describe("Production Readiness Audit - Follow-Up Sequence & Background Processing", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(prisma.conversation, "findUnique").mockResolvedValue(null);
     // Default safe mocks for count to avoid DB connections in finishIfDone
     vi.spyOn(prisma.send, "count").mockResolvedValue(1);
     vi.spyOn(prisma.campaignRecipientState, "count").mockResolvedValue(1);

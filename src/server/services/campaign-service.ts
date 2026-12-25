@@ -28,7 +28,7 @@ import {
   type SequenceStepTemplateEntry,
 } from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
-import { buildApprovedSequenceSnapshot } from "./sequence-snapshot.js";
+import { buildApprovedSequenceSnapshot, updateSnapshotScheduleConfig } from "./sequence-snapshot.js";
 import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
@@ -1247,6 +1247,17 @@ export async function startCampaign(req: Request, id: string, scheduleConfig?: C
   await prisma.$transaction(async (tx) => {
     const now = new Date();
     const initialAt = scheduleConfig?.initialSendAt ? new Date(scheduleConfig.initialSendAt) : now;
+    const existingForSnapshot = scheduleConfig
+      ? await tx.campaign.findUnique({
+          where: { id },
+          select: { approvedSequenceSnapshot: true },
+        })
+      : null;
+    const updatedSnapshot =
+      scheduleConfig && existingForSnapshot?.approvedSequenceSnapshot
+        ? updateSnapshotScheduleConfig(existingForSnapshot.approvedSequenceSnapshot, scheduleConfig)
+        : null;
+
     await transition(
       tx,
       id,
@@ -1256,6 +1267,9 @@ export async function startCampaign(req: Request, id: string, scheduleConfig?: C
         startedAt: now,
         pausedReason: null,
         ...(scheduleConfig ? { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue } : {}),
+        ...(updatedSnapshot
+          ? { approvedSequenceSnapshot: updatedSnapshot as unknown as Prisma.InputJsonValue }
+          : {}),
       },
       "Only approved campaigns can be started."
     );
@@ -1298,9 +1312,22 @@ export async function rescheduleRemainingCampaign(req: Request, id: string, sche
 
   return prisma.$transaction(
     async (tx) => {
+      const existingForSnapshot = await tx.campaign.findUnique({
+        where: { id },
+        select: { approvedSequenceSnapshot: true },
+      });
+      const updatedSnapshot = existingForSnapshot?.approvedSequenceSnapshot
+        ? updateSnapshotScheduleConfig(existingForSnapshot.approvedSequenceSnapshot, scheduleConfig)
+        : null;
+
       await tx.campaign.update({
         where: { id },
-        data: { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue },
+        data: {
+          scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue,
+          ...(updatedSnapshot
+            ? { approvedSequenceSnapshot: updatedSnapshot as unknown as Prisma.InputJsonValue }
+            : {}),
+        },
       });
 
       for (const step of scheduleConfig.steps) {

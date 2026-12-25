@@ -122,6 +122,7 @@ function setupInMemoryStore(initialNow: number) {
 
   vi.spyOn(prisma.suppressionEntry, "findUnique").mockResolvedValue(null);
   vi.spyOn(prisma.suppressionEntry, "findMany").mockResolvedValue([]);
+  vi.spyOn(prisma.conversation, "findUnique").mockResolvedValue(null);
   vi.spyOn(prisma.contact, "findUnique").mockResolvedValue(null);
   vi.spyOn(prisma.campaignRecipientState, "count").mockResolvedValue(0);
   vi.spyOn(prisma.campaignRecipientState, "findUnique").mockResolvedValue(null);

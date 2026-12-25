@@ -19,6 +19,8 @@ import { pauseCampaign } from "./campaign-service.js";
 import { checkPreSendScreening } from "./recipient-screening.js";
 import { isInboxMonitoringSafe } from "./inbox-monitor.js";
 import { onStepSent } from "./sequence-service.js";
+import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
+import { isMeetingBooked } from "./conversation-service.js";
 import {
   CampaignScheduleConfigSchema,
   isAfterEndDate,
@@ -646,7 +648,7 @@ export async function sendOneDetailed(campaign: {
 
   // Re-check the campaign, suppression list, and email validity at the last moment
   const [current, suppression, contactRecord] = await Promise.all([
-    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, scheduleConfig: true, automationMode: true } }),
+    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, scheduleConfig: true, approvedSequenceSnapshot: true, automationMode: true } }),
     prisma.suppressionEntry.findUnique({ where: { email: send.email } }),
     prisma.contact.findUnique({ where: { email: send.email }, select: { emailVerificationStatus: true, emailVerificationReason: true } }),
   ]);
@@ -699,9 +701,48 @@ export async function sendOneDetailed(campaign: {
       return "skipped";
     }
 
+    // 2a. Meeting-booked check: stop follow-ups even if state update raced
+    const bookedConv = await prisma.conversation?.findUnique?.({
+      where: {
+        campaignId_recipientEmail: {
+          campaignId: campaign.id,
+          recipientEmail: send.email.toLowerCase(),
+        },
+      },
+      select: { status: true, meetingStatus: true, meetingAt: true },
+    });
+    if (isMeetingBooked(bookedConv)) {
+      await prisma.send.update({
+        where: { id: send.id },
+        data: { status: "CANCELLED", skipReason: "Meeting booked — follow-up stopped" },
+      });
+      await prisma.campaignRecipientState.updateMany({
+        where: {
+          campaignId: campaign.id,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          pausedReason: "Meeting booked — follow-up stopped",
+          cancelledReason: "Meeting booked",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await finishIfDone(campaign.id);
+      return "skipped";
+    }
+
     // 2b. Schedule window & end-date check: hold until next permitted day/time if outside window
-    const parsedSchedule = current?.scheduleConfig
-      ? CampaignScheduleConfigSchema.safeParse(current.scheduleConfig)
+    // Uses the same schedule source of truth as onStepSent: approvedSequenceSnapshot.scheduleConfig
+    // when a snapshot exists, falling back to campaign.scheduleConfig for legacy campaigns.
+    const currentSnapshot = parseApprovedSequenceSnapshot(
+      (current as { approvedSequenceSnapshot?: unknown } | null)?.approvedSequenceSnapshot
+    );
+    const effectiveScheduleRaw = currentSnapshot ? currentSnapshot.scheduleConfig : current?.scheduleConfig;
+    const parsedSchedule = effectiveScheduleRaw
+      ? CampaignScheduleConfigSchema.safeParse(effectiveScheduleRaw)
       : null;
     if (parsedSchedule?.success) {
       const scheduleCfg = parsedSchedule.data;
@@ -931,13 +972,24 @@ export async function sendOneDetailed(campaign: {
     status: "CLAIMED",
     ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
   };
-  const [freshSend, freshCampaign, freshRecipientState] = await Promise.all([
+  const [freshSend, freshCampaign, freshRecipientState, freshConversation] = await Promise.all([
     prisma.send.findUnique({ where: { id: send.id }, select: { status: true, attempts: true } }),
     prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true } }),
     prisma.campaignRecipientState?.findUnique?.({
       where: { campaignId_email: { campaignId: campaign.id, email: send.email } },
       select: { state: true },
     }) ?? Promise.resolve(null),
+    send.stepIndex > 0
+      ? prisma.conversation?.findUnique?.({
+          where: {
+            campaignId_recipientEmail: {
+              campaignId: campaign.id,
+              recipientEmail: send.email.toLowerCase(),
+            },
+          },
+          select: { status: true, meetingStatus: true, meetingAt: true },
+        }) ?? Promise.resolve(null)
+      : Promise.resolve(null),
   ]);
   if (
     !freshSend ||
@@ -964,6 +1016,27 @@ export async function sendOneDetailed(campaign: {
     await prisma.send.updateMany({
       where: claimWhere,
       data: { status: "CANCELLED", skipReason: `Recipient entered terminal state before dispatch: ${freshRecipientState.state}` },
+    });
+    return "skipped";
+  }
+  if (send.stepIndex > 0 && isMeetingBooked(freshConversation)) {
+    await prisma.send.updateMany({
+      where: claimWhere,
+      data: { status: "CANCELLED", skipReason: "Meeting booked — follow-up stopped" },
+    });
+    await prisma.campaignRecipientState?.updateMany?.({
+      where: {
+        campaignId: campaign.id,
+        email: send.email,
+        state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+      },
+      data: {
+        state: "CANCELLED",
+        pausedReason: "Meeting booked — follow-up stopped",
+        cancelledReason: "Meeting booked",
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
     });
     return "skipped";
   }
