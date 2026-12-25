@@ -1,14 +1,25 @@
--- PR #5 Phase 1: Person Identity Foundation (additive only + idempotent 1:1 backfill)
+-- PR #5 Phase 1: Person Identity Foundation (additive only + rerunnable DDL + idempotent 1:1 backfill)
 -- Never merges existing Contact records and never infers identity by name/company/title.
+-- Note: Contact remains the canonical source for existing profile fields
+-- (firstName, lastName, company, title, phone, email) until intentional consolidation.
 
--- CreateEnum
-CREATE TYPE "PersonEmailType" AS ENUM ('WORK', 'PERSONAL', 'ROLE', 'OTHER');
+-- CreateEnum (rerunnable)
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'PersonEmailType') THEN
+    CREATE TYPE "PersonEmailType" AS ENUM ('WORK', 'PERSONAL', 'ROLE', 'OTHER');
+  END IF;
+END $$;
 
--- CreateEnum
-CREATE TYPE "PersonEmailStatus" AS ENUM ('ACTIVE', 'BOUNCED', 'INVALID', 'UNVERIFIED');
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'PersonEmailStatus') THEN
+    CREATE TYPE "PersonEmailStatus" AS ENUM ('ACTIVE', 'BOUNCED', 'INVALID', 'UNVERIFIED');
+  END IF;
+END $$;
 
--- CreateTable
-CREATE TABLE "persons" (
+-- CreateTable (rerunnable)
+CREATE TABLE IF NOT EXISTS "persons" (
     "id" TEXT NOT NULL,
     "displayName" TEXT,
     "firstName" TEXT,
@@ -24,8 +35,7 @@ CREATE TABLE "persons" (
     CONSTRAINT "persons_pkey" PRIMARY KEY ("id")
 );
 
--- CreateTable
-CREATE TABLE "person_email_addresses" (
+CREATE TABLE IF NOT EXISTS "person_email_addresses" (
     "id" TEXT NOT NULL,
     "personId" TEXT NOT NULL,
     "email" CITEXT NOT NULL,
@@ -39,43 +49,63 @@ CREATE TABLE "person_email_addresses" (
     CONSTRAINT "person_email_addresses_pkey" PRIMARY KEY ("id")
 );
 
--- AlterTable
-ALTER TABLE "contacts" ADD COLUMN "personId" TEXT;
+-- AlterTable (rerunnable)
+ALTER TABLE "contacts" ADD COLUMN IF NOT EXISTS "personId" TEXT;
 
--- CreateIndex
-CREATE INDEX "persons_company_idx" ON "persons"("company");
+-- CreateIndex (rerunnable)
+CREATE INDEX IF NOT EXISTS "persons_company_idx" ON "persons"("company");
 
--- CreateIndex
-CREATE INDEX "persons_createdById_idx" ON "persons"("createdById");
+CREATE INDEX IF NOT EXISTS "persons_createdById_idx" ON "persons"("createdById");
 
--- CreateIndex
-CREATE UNIQUE INDEX "person_email_addresses_email_key" ON "person_email_addresses"("email");
+CREATE UNIQUE INDEX IF NOT EXISTS "person_email_addresses_email_key" ON "person_email_addresses"("email");
 
--- CreateIndex
-CREATE INDEX "person_email_addresses_personId_idx" ON "person_email_addresses"("personId");
+CREATE INDEX IF NOT EXISTS "person_email_addresses_personId_idx" ON "person_email_addresses"("personId");
 
--- CreateIndex
-CREATE INDEX "person_email_addresses_personId_isPrimary_idx" ON "person_email_addresses"("personId", "isPrimary");
+CREATE INDEX IF NOT EXISTS "person_email_addresses_personId_isPrimary_idx" ON "person_email_addresses"("personId", "isPrimary");
 
 -- Enforce at most ONE primary email address per person at the database level
-CREATE UNIQUE INDEX "person_email_addresses_one_primary_per_person_idx"
+CREATE UNIQUE INDEX IF NOT EXISTS "person_email_addresses_one_primary_per_person_idx"
   ON "person_email_addresses"("personId")
   WHERE "isPrimary" = true;
 
--- CreateIndex
-CREATE INDEX "contacts_personId_idx" ON "contacts"("personId");
+CREATE INDEX IF NOT EXISTS "contacts_personId_idx" ON "contacts"("personId");
 
--- AddForeignKey
-ALTER TABLE "person_email_addresses"
-  ADD CONSTRAINT "person_email_addresses_personId_fkey"
-  FOREIGN KEY ("personId") REFERENCES "persons"("id")
-  ON DELETE CASCADE ON UPDATE CASCADE;
+-- AddForeignKey (rerunnable)
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'persons_createdById_fkey'
+  ) THEN
+    ALTER TABLE "persons"
+      ADD CONSTRAINT "persons_createdById_fkey"
+      FOREIGN KEY ("createdById") REFERENCES "users"("id")
+      ON DELETE SET NULL ON UPDATE CASCADE;
+  END IF;
+END $$;
 
--- AddForeignKey
-ALTER TABLE "contacts"
-  ADD CONSTRAINT "contacts_personId_fkey"
-  FOREIGN KEY ("personId") REFERENCES "persons"("id")
-  ON DELETE SET NULL ON UPDATE CASCADE;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'person_email_addresses_personId_fkey'
+  ) THEN
+    ALTER TABLE "person_email_addresses"
+      ADD CONSTRAINT "person_email_addresses_personId_fkey"
+      FOREIGN KEY ("personId") REFERENCES "persons"("id")
+      ON DELETE CASCADE ON UPDATE CASCADE;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'contacts_personId_fkey'
+  ) THEN
+    ALTER TABLE "contacts"
+      ADD CONSTRAINT "contacts_personId_fkey"
+      FOREIGN KEY ("personId") REFERENCES "persons"("id")
+      ON DELETE SET NULL ON UPDATE CASCADE;
+  END IF;
+END $$;
 
 -- Deterministic, idempotent 1:1 historical backfill for all existing Contacts
 -- 1. Create one Person per existing Contact
@@ -115,7 +145,19 @@ FROM "contacts" c
 WHERE c."personId" IS NULL
 ON CONFLICT ("email") DO NOTHING;
 
--- 3. Link Contact.personId -> new Person
+-- 3. Link Contact.personId -> Person ONLY when both the Person and its matching
+--    PersonEmailAddress exist for that exact (personId, email) pair.
 UPDATE "contacts" c
 SET "personId" = 'prn_' || c."id"
-WHERE c."personId" IS NULL;
+WHERE c."personId" IS NULL
+  AND EXISTS (
+    SELECT 1
+    FROM "persons" p
+    WHERE p."id" = 'prn_' || c."id"
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM "person_email_addresses" pea
+    WHERE pea."personId" = 'prn_' || c."id"
+      AND pea."email" = c."email"
+  );

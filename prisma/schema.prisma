@@ -231,6 +231,9 @@ model Contact {
 
 // ---------------------------------------------------------------------------
 // Person Identity Foundation (PR #5 Phase 1 — additive only)
+// Note: Contact remains the canonical source for existing profile fields
+// (firstName, lastName, company, title, phone, email) until intentional
+// consolidation in a future phase.
 // ---------------------------------------------------------------------------
 
 enum PersonEmailType {
@@ -257,6 +260,7 @@ model Person {
   phone       String?
   notes       String?
   createdById String?
+  createdBy   User?    @relation("PersonCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   createdAt   DateTime @default(now()) @db.Timestamptz
   updatedAt   DateTime @updatedAt @db.Timestamptz
 
@@ -713,6 +717,7 @@ model User {
   collaboratorsAdded     CampaignCollaborator[] @relation("CollaboratorAddedBy")
   templatesCreated       Template[]             @relation("TemplateCreatedBy")
   contactsCreated        Contact[]              @relation("ContactCreatedBy")
+  personsCreated         Person[]               @relation("PersonCreatedBy")
   contactListsCreated    ContactList[]          @relation("ContactListCreatedBy")
   mailboxAccount         UserMailbox?
   mailboxAccess          MailboxAccess[]        @relation("UserMailboxAccess")
