@@ -1659,7 +1659,7 @@ export async function retryFailed(req: Request, id: string) {
     await requireCampaignMailbox(id);
   }
   return prisma.$transaction(async (tx) => {
-    const requeued = await tx.send.updateMany({ where: { campaignId: id, status: "FAILED" }, data: { status: "PENDING", lastError: null } });
+    const requeued = await tx.send.updateMany({ where: { campaignId: id, status: "FAILED" }, data: { status: "PENDING", dispatchStartedAt: null, lastError: null } });
     if (requeued.count === 0) throw AppError.badRequest("NOTHING_TO_RETRY", "There are no failed messages to retry.");
     if (campaign.status === "COMPLETED") {
       await transition(tx, id, ["COMPLETED"], { status: "SENDING", completedAt: null }, "The campaign changed; refresh and try again.");
@@ -1676,7 +1676,7 @@ export async function resolveUnknown(req: Request, campaignId: string, sendId: s
     if (!send) throw AppError.notFound("SEND_NOT_FOUND", "That message no longer exists.");
     const updated = await tx.send.updateMany({
       where: { id: sendId, status: "UNKNOWN" },
-      data: outcome === "sent" ? { status: "SENT", sentAt: send.claimedAt ?? new Date() } : { status: "PENDING" },
+      data: outcome === "sent" ? { status: "SENT", sentAt: send.claimedAt ?? new Date() } : { status: "PENDING", dispatchStartedAt: null },
     });
     if (updated.count !== 1) throw AppError.conflict("INVALID_STATUS", "This message has already been resolved.");
     if (outcome === "retry") {

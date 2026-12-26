@@ -545,42 +545,60 @@ export async function stopSequenceForRecipient(
   targetState: RecipientSequenceState = "CANCELLED",
   db: Tx | typeof prisma = prisma
 ): Promise<number> {
-  const { count } = await db.send.updateMany({
-    where: {
-      campaignId,
-      email,
-      status: { in: ["PENDING", "CLAIMED"] },
-      stepIndex: { gt: 0 },
-    },
-    data: {
-      status: "CANCELLED",
-      skipReason: reason,
-    },
-  });
+  const executeStop = async (tx: Tx | typeof prisma): Promise<number> => {
+    // Only cancel pre-dispatch follow-ups. In-flight sends (`status = 'CLAIMED' AND dispatchStartedAt IS NOT NULL`)
+    // have already passed the dispatch-start boundary and MUST be preserved so the worker can record SENT/sentAt.
+    // Updating CampaignRecipientState below still blocks all subsequent follow-up steps.
+    const { count } = await tx.send.updateMany({
+      where: {
+        campaignId,
+        email,
+        stepIndex: { gt: 0 },
+        OR: [
+          { status: "PENDING" },
+          { status: "CLAIMED", dispatchStartedAt: null },
+        ],
+      },
+      data: {
+        status: "CANCELLED",
+        skipReason: reason,
+      },
+    });
 
-  await db.campaignRecipientState.upsert({
-    where: { campaignId_email: { campaignId, email } },
-    update: {
-      state: targetState,
-      cancelledReason: reason,
-      nextActionAt: null,
-      nextStepIndex: null,
-      ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
-      ...(targetState === "BOUNCED" ? { bouncedAt: new Date() } : {}),
-      ...(targetState === "SUPPRESSED" ? { unsubscribedAt: new Date() } : {}),
-    },
-    create: {
-      campaignId,
-      email,
-      state: targetState,
-      cancelledReason: reason,
-      nextActionAt: null,
-      nextStepIndex: null,
-      ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
-    },
-  });
+    await tx.campaignRecipientState.upsert({
+      where: { campaignId_email: { campaignId, email } },
+      update: {
+        state: targetState,
+        cancelledReason: reason,
+        nextActionAt: null,
+        nextStepIndex: null,
+        ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
+        ...(targetState === "BOUNCED" ? { bouncedAt: new Date() } : {}),
+        ...(targetState === "SUPPRESSED" ? { unsubscribedAt: new Date() } : {}),
+      },
+      create: {
+        campaignId,
+        email,
+        state: targetState,
+        cancelledReason: reason,
+        nextActionAt: null,
+        nextStepIndex: null,
+        ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
+        ...(targetState === "BOUNCED" ? { bouncedAt: new Date() } : {}),
+        ...(targetState === "SUPPRESSED" ? { unsubscribedAt: new Date() } : {}),
+      },
+    });
 
-  return count;
+    return count;
+  };
+
+  if (db === prisma && typeof prisma.$transaction === "function") {
+    return prisma.$transaction(async (tx) => {
+      await acquireEmailAndRecipientLocks(tx, campaignId, email);
+      return executeStop(tx);
+    });
+  }
+  return executeStop(db);
 }
 
 /**

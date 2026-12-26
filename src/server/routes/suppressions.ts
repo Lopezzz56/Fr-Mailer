@@ -59,15 +59,51 @@ router.post(
   })
 );
 
-// Founders only: re-enables email to an address
+// Founders only: re-enables email to an address.
+// Serializes under the global email suppression lock so a concurrent opt-out or hard bounce
+// cannot be silently defeated. High-trust compliance suppressions (UNSUBSCRIBE, SPAM_COMPLAINT,
+// HARD_BOUNCE) require explicit `?confirmReenable=true`.
+const COMPLIANCE_SUPPRESSION_REASONS = new Set(["UNSUBSCRIBE", "SPAM_COMPLAINT", "HARD_BOUNCE"]);
+
 router.delete(
   "/:id",
   requirePermission("suppressions.remove"),
   asyncHandler(async (req, res) => {
     const id = IdSchema.parse(req.params.id);
-    const entry = await prisma.suppressionEntry.delete({ where: { id } });
-    await audit(req, { action: "suppression.remove", entityType: "SuppressionEntry", entityId: id, metadata: { email: entry.email, reason: entry.reason } });
-    ok(res, { id });
+    const confirmReenable = req.query.confirmReenable === "true";
+
+    const entry = await prisma.$transaction(async (tx) => {
+      const target = await tx.suppressionEntry.findUnique({ where: { id } });
+      if (!target) throw AppError.notFound("Suppression entry not found.");
+
+      await acquireSuppressionLock(tx, target.email);
+
+      // Re-read inside the lock to ensure we evaluate the latest state for this exact row.
+      const fresh = await tx.suppressionEntry.findUnique({ where: { id } });
+      if (!fresh) throw AppError.notFound("Suppression entry not found.");
+
+      if (COMPLIANCE_SUPPRESSION_REASONS.has(fresh.reason) && !confirmReenable) {
+        throw AppError.conflict(
+          "COMPLIANCE_SUPPRESSION_PROTECTED",
+          `Cannot remove ${fresh.reason} suppression without explicit confirmation (?confirmReenable=true).`
+        );
+      }
+
+      const deleted = await tx.suppressionEntry.delete({ where: { id: fresh.id } });
+      await audit(
+        req,
+        {
+          action: "suppression.remove",
+          entityType: "SuppressionEntry",
+          entityId: id,
+          metadata: { email: deleted.email, reason: deleted.reason, confirmReenable },
+        },
+        tx
+      );
+      return deleted;
+    });
+
+    ok(res, { id: entry.id });
   })
 );
 

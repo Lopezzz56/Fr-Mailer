@@ -291,6 +291,10 @@ async function applyClassification(message: IncomingMessage, domain: string, mai
       const sentiment = classifyReplySentiment(result.snippet || message.text, message.subject);
 
       await prisma.$transaction(async (tx) => {
+        // High 4 & High 5: Acquire canonical locks at the VERY START of the reply transaction
+        // (suppression(email) -> recipient(campaignId, email)) BEFORE any row writes/locks.
+        await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
+
         // Record into Conversation thread (creates Conversation if first reply or appends if multi-turn)
         const { isFirstReply } = await recordInboundReplyToConversation({
           campaignId: send.campaignId,
@@ -337,7 +341,6 @@ async function applyClassification(message: IncomingMessage, domain: string, mai
           });
 
           if (sentiment.sentiment === "UNSUBSCRIBE") {
-            await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
             await tx.suppressionEntry.upsert({
               where: { email: send.email },
               update: {},

@@ -120,6 +120,7 @@ describe("PR #6 — Schedule Snapshot Sync & Meeting-Booked Dispatch Boundary (U
     } as any);
     vi.spyOn(inboxMonitor, "isInboxMonitoringSafe").mockResolvedValue({ safe: true } as any);
     vi.spyOn(screeningSvc, "checkPreSendScreening").mockResolvedValue({ allowed: true } as any);
+    vi.spyOn(screeningSvc, "checkPreSendScreeningWithClient").mockResolvedValue({ allowed: true } as any);
     vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     );
