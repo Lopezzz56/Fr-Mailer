@@ -12,7 +12,7 @@ import {
 } from "../../shared/scheduling.js";
 
 const mockTx = {
-  campaign: { update: vi.fn() },
+  campaign: { findUnique: vi.fn().mockResolvedValue(null), update: vi.fn() },
   campaignSequenceStep: { updateMany: vi.fn(), findMany: vi.fn() },
   send: { updateMany: vi.fn(), findMany: vi.fn(), update: vi.fn() },
   campaignRecipientState: { findMany: vi.fn(), updateMany: vi.fn() },

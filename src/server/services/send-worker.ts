@@ -16,9 +16,13 @@ import { getTransport } from "./mailer.js";
 import { classifySmtpError } from "./smtp-outcome.js";
 import { unsubscribeHeaders, unsubscribeUrl } from "./unsubscribe.js";
 import { pauseCampaign } from "./campaign-service.js";
-import { checkPreSendScreening } from "./recipient-screening.js";
+import { checkPreSendScreening, checkPreSendScreeningWithClient } from "./recipient-screening.js";
 import { isInboxMonitoringSafe } from "./inbox-monitor.js";
 import { onStepSent } from "./sequence-service.js";
+import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
+import { isMeetingBooked } from "./conversation-service.js";
+import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
+import { upsertComplianceSuppression } from "../lib/suppression.js";
 import {
   CampaignScheduleConfigSchema,
   isAfterEndDate,
@@ -363,16 +367,59 @@ export async function getMailboxBudgets(dailyLimit = env.DAILY_SEND_LIMIT): Prom
  * Self-hosted (single process) calls this at boot with olderThanMs = 0. Serverless passes a
  * threshold longer than any function can run, so another instance's in-flight send is untouched.
  */
-export async function recoverInterruptedSends(olderThanMs = 0): Promise<number> {
-  const { count } = await prisma.send.updateMany({
-    where: { status: "CLAIMED", ...(olderThanMs ? { claimedAt: { lt: new Date(Date.now() - olderThanMs) } } : {}) },
-    data: {
-      status: "UNKNOWN",
-      lastError:
-        "Sending was interrupted while this message was being handed to the mailbox. It may or may not have been delivered.",
-    },
-  });
-  return count;
+export const STALE_PRE_DISPATCH_MS = 15 * 60_000;
+export const STALE_DISPATCH_STARTED_MS = 15 * 60_000;
+
+/**
+ * Recovers interrupted CLAIMED sends left behind by a crashed/timed-out worker.
+ *
+ * Defensible multi-instance recovery protocol (PR #6):
+ * - Dispatch-started rows (`dispatchStartedAt IS NOT NULL`) are ALWAYS protected by
+ *   `dispatchStartedAt < now - dispatchStaleMs` — even when `olderThanMs === 0`.
+ *   A restarting Worker B can therefore NEVER mark Worker A's active SMTP handoff UNKNOWN.
+ * - Pre-dispatch claims (`dispatchStartedAt IS NULL`):
+ *     * When `olderThanMs > 0`: only recover claims with `claimedAt < now - olderThanMs`.
+ *     * When `olderThanMs === 0`: recover all pre-dispatch claims (used only during an
+ *       explicit stop-the-line single-instance drain / legacy migration cleanup).
+ * - Boot recovery (`src/server/index.ts`) MUST pass explicit stale cutoffs
+ *   `(STALE_PRE_DISPATCH_MS, STALE_DISPATCH_STARTED_MS)`.
+ */
+export async function recoverInterruptedSends(
+  olderThanMs = 0,
+  dispatchStaleMs = STALE_DISPATCH_STARTED_MS
+): Promise<number> {
+  const data = {
+    status: "UNKNOWN" as const,
+    lastError:
+      "Sending was interrupted while this message was being handed to the mailbox. It may or may not have been delivered.",
+  };
+
+  const inFlightCutoff = new Date(Date.now() - dispatchStaleMs);
+  const preDispatchWhere: Prisma.SendWhereInput = olderThanMs
+    ? {
+        status: "CLAIMED",
+        dispatchStartedAt: null,
+        claimedAt: { lt: new Date(Date.now() - olderThanMs) },
+      }
+    : {
+        status: "CLAIMED",
+        dispatchStartedAt: null,
+      };
+
+  const [preDispatch, inFlight] = await Promise.all([
+    prisma.send.updateMany({
+      where: preDispatchWhere,
+      data,
+    }),
+    prisma.send.updateMany({
+      where: {
+        status: "CLAIMED",
+        dispatchStartedAt: { not: null, lt: inFlightCutoff },
+      },
+      data,
+    }),
+  ]);
+  return preDispatch.count + inFlight.count;
 }
 
 // ---------------------------------------------------------------------------
@@ -646,7 +693,7 @@ export async function sendOneDetailed(campaign: {
 
   // Re-check the campaign, suppression list, and email validity at the last moment
   const [current, suppression, contactRecord] = await Promise.all([
-    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, scheduleConfig: true, automationMode: true } }),
+    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, scheduleConfig: true, approvedSequenceSnapshot: true, automationMode: true } }),
     prisma.suppressionEntry.findUnique({ where: { email: send.email } }),
     prisma.contact.findUnique({ where: { email: send.email }, select: { emailVerificationStatus: true, emailVerificationReason: true } }),
   ]);
@@ -699,9 +746,48 @@ export async function sendOneDetailed(campaign: {
       return "skipped";
     }
 
+    // 2a. Meeting-booked check: stop follow-ups even if state update raced
+    const bookedConv = await prisma.conversation?.findUnique?.({
+      where: {
+        campaignId_recipientEmail: {
+          campaignId: campaign.id,
+          recipientEmail: send.email.toLowerCase(),
+        },
+      },
+      select: { status: true, meetingStatus: true, meetingAt: true },
+    });
+    if (isMeetingBooked(bookedConv)) {
+      await prisma.send.update({
+        where: { id: send.id },
+        data: { status: "CANCELLED", skipReason: "Meeting booked — follow-up stopped" },
+      });
+      await prisma.campaignRecipientState.updateMany({
+        where: {
+          campaignId: campaign.id,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          pausedReason: "Meeting booked — follow-up stopped",
+          cancelledReason: "Meeting booked",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await finishIfDone(campaign.id);
+      return "skipped";
+    }
+
     // 2b. Schedule window & end-date check: hold until next permitted day/time if outside window
-    const parsedSchedule = current?.scheduleConfig
-      ? CampaignScheduleConfigSchema.safeParse(current.scheduleConfig)
+    // Uses the same schedule source of truth as onStepSent: approvedSequenceSnapshot.scheduleConfig
+    // when a snapshot exists, falling back to campaign.scheduleConfig for legacy campaigns.
+    const currentSnapshot = parseApprovedSequenceSnapshot(
+      (current as { approvedSequenceSnapshot?: unknown } | null)?.approvedSequenceSnapshot
+    );
+    const effectiveScheduleRaw = currentSnapshot ? currentSnapshot.scheduleConfig : current?.scheduleConfig;
+    const parsedSchedule = effectiveScheduleRaw
+      ? CampaignScheduleConfigSchema.safeParse(effectiveScheduleRaw)
       : null;
     if (parsedSchedule?.success) {
       const scheduleCfg = parsedSchedule.data;
@@ -839,7 +925,7 @@ export async function sendOneDetailed(campaign: {
     const claimWhere: Prisma.SendWhereInput = {
       id: send.id,
       status: "CLAIMED",
-      ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
+      dispatchStartedAt: null,
       ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
     };
     const requeued = await prisma.send.updateMany({
@@ -866,7 +952,7 @@ export async function sendOneDetailed(campaign: {
     const claimWhere: Prisma.SendWhereInput = {
       id: send.id,
       status: "CLAIMED",
-      ...(send.claimedAt ? { claimedAt: send.claimedAt } : {}),
+      dispatchStartedAt: null,
       ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
     };
     const blocked = await prisma.send.updateMany({
@@ -923,49 +1009,180 @@ export async function sendOneDetailed(campaign: {
     headers["References"] = send.inReplyToId;
   }
 
-  // P0 #1 Atomic dispatch boundary: immediately before SMTP handoff, confirm we STILL own the
-  // CLAIMED row, the campaign is STILL SENDING, and the recipient has not entered a terminal state.
-  // Once getTransport(mailbox).send() begins, an in-flight email cannot be recalled.
+  // P0 #1 + PR #6 Dispatch-Start Boundary:
+  // Inside a short PostgreSQL transaction (NO SMTP network I/O held under lock!), acquire the
+  // canonical locks in strict order:
+  //   1. Global email suppression lock: `pr6:suppression:<email-lower>`
+  //   2. Campaign-recipient lock:       `pr6:recipient:<campaignId>:<email-lower>`
+  // Re-check claim ownership, campaign status, active global suppression, campaign screening
+  // exclusion, terminal recipient state, and booked-meeting status, then perform the conditional
+  // dispatch-start transition (`claimedAt = now()`).
+  //
+  // In-flight semantics:
+  // - If suppression, unsubscribe, screening exclusion, or meeting booking wins the lock BEFORE
+  //   this transaction commits, the Send is cancelled/skipped and NO email is handed to SMTP.
+  // - Once this transaction commits, the locks are released and the message is IN FLIGHT to SMTP.
+  //   An in-flight SMTP message cannot reliably be recalled.
   const claimWhere: Prisma.SendWhereInput = {
     id: send.id,
     status: "CLAIMED",
     ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
   };
-  const [freshSend, freshCampaign, freshRecipientState] = await Promise.all([
-    prisma.send.findUnique({ where: { id: send.id }, select: { status: true, attempts: true } }),
-    prisma.campaign.findUnique({ where: { id: campaign.id }, select: { status: true } }),
-    prisma.campaignRecipientState?.findUnique?.({
-      where: { campaignId_email: { campaignId: campaign.id, email: send.email } },
-      select: { state: true },
-    }) ?? Promise.resolve(null),
-  ]);
-  if (
-    !freshSend ||
-    freshSend.status !== "CLAIMED" ||
-    (send.attempts !== undefined && freshSend.attempts !== send.attempts)
-  ) {
-    console.warn(
-      "[worker] aborting SMTP dispatch because send claim was cancelled or superseded",
-      JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, currentStatus: freshSend?.status ?? "MISSING" })
-    );
-    return "skipped";
-  }
-  if (!freshCampaign || freshCampaign.status !== "SENDING") {
-    await prisma.send.updateMany({
-      where: claimWhere,
-      data: { status: "PENDING", attempts: { decrement: 1 } },
+  const runDispatchStartGate = async (tx: typeof prisma | Prisma.TransactionClient) => {
+    await acquireEmailAndRecipientLocks(tx, campaign.id, send.email);
+
+    const [
+      freshSend,
+      freshCampaign,
+      freshSuppression,
+      freshRecipientState,
+      freshConversation,
+    ] = await Promise.all([
+      tx.send.findUnique({ where: { id: send.id }, select: { status: true, attempts: true, dispatchStartedAt: true } }),
+      tx.campaign.findUnique({ where: { id: campaign.id }, select: { status: true, outreachType: true } }),
+      tx.suppressionEntry?.findUnique?.({
+        where: { email: send.email },
+        select: { expiresAt: true },
+      }) ?? Promise.resolve(null),
+      tx.campaignRecipientState?.findUnique?.({
+        where: { campaignId_email: { campaignId: campaign.id, email: send.email } },
+        select: { state: true },
+      }) ?? Promise.resolve(null),
+      send.stepIndex > 0
+        ? tx.conversation?.findUnique?.({
+            where: {
+              campaignId_recipientEmail: {
+                campaignId: campaign.id,
+                recipientEmail: send.email.toLowerCase(),
+              },
+            },
+            select: { status: true, meetingStatus: true, meetingAt: true },
+          }) ?? Promise.resolve(null)
+        : Promise.resolve(null),
+    ]);
+
+    if (
+      !freshSend ||
+      freshSend.status !== "CLAIMED" ||
+      freshSend.dispatchStartedAt != null ||
+      (send.attempts !== undefined && freshSend.attempts !== send.attempts)
+    ) {
+      console.warn(
+        "[worker] aborting SMTP dispatch because send claim was cancelled, started, or superseded",
+        JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, currentStatus: freshSend?.status ?? "MISSING" })
+      );
+      return "skipped" as const;
+    }
+    if (!freshCampaign || freshCampaign.status !== "SENDING") {
+      await tx.send.updateMany({
+        where: claimWhere,
+        data: { status: "PENDING", attempts: { decrement: 1 } },
+      });
+      return "deferred" as const;
+    }
+    if (
+      freshSuppression &&
+      (!freshSuppression.expiresAt || freshSuppression.expiresAt > new Date())
+    ) {
+      await tx.send.updateMany({
+        where: claimWhere,
+        data: { status: "SKIPPED", skipReason: "Suppressed before dispatch" },
+      });
+      await tx.campaignRecipientState?.updateMany?.({
+        where: {
+          campaignId: campaign.id,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "SUPPRESSED",
+          cancelledReason: "Suppressed before dispatch",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      return "skipped" as const;
+    }
+    // Critical 2: Revalidate FULL screening policy, decision semantics, and evidence freshness
+    // under the canonical locks (not just EXCLUDE).
+    try {
+      const screeningCheck = await checkPreSendScreeningWithClient(tx as any, {
+        campaignId: campaign.id,
+        campaignOwnerId: campaign.createdById ?? null,
+        campaignPurpose: freshCampaign.outreachType ?? "CUSTOMER_OUTREACH",
+        email: send.email,
+      });
+      if (!screeningCheck.allowed) {
+        await tx.send.updateMany({
+          where: claimWhere,
+          data: { status: "SKIPPED", skipReason: screeningCheck.reason },
+        });
+        return "skipped" as const;
+      }
+    } catch (screenErr) {
+      console.warn(
+        "[worker] dispatch-start screening error; deferring send without dispatching SMTP",
+        JSON.stringify({ campaignId: campaign.id, sendId: send.id, email: send.email, error: (screenErr as Error)?.message })
+      );
+      await tx.send.updateMany({
+        where: claimWhere,
+        data: { status: "PENDING", attempts: { decrement: 1 } },
+      });
+      return "deferred" as const;
+    }
+    if (
+      freshRecipientState &&
+      ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"].includes(freshRecipientState.state)
+    ) {
+      await tx.send.updateMany({
+        where: claimWhere,
+        data: { status: "CANCELLED", skipReason: `Recipient entered terminal state before dispatch: ${freshRecipientState.state}` },
+      });
+      return "skipped" as const;
+    }
+    if (send.stepIndex > 0 && isMeetingBooked(freshConversation)) {
+      await tx.send.updateMany({
+        where: claimWhere,
+        data: { status: "CANCELLED", skipReason: "Meeting booked — follow-up stopped" },
+      });
+      await tx.campaignRecipientState?.updateMany?.({
+        where: {
+          campaignId: campaign.id,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          pausedReason: "Meeting booked — follow-up stopped",
+          cancelledReason: "Meeting booked",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      return "skipped" as const;
+    }
+
+    // Critical 3: Unambiguous dispatch-start transition.
+    // Once `dispatchStartedAt` is set inside this committed transaction, the message is
+    // officially IN FLIGHT to SMTP. Pre-dispatch cancellation (`stopSequenceForRecipient`)
+    // only cancels `PENDING` or `CLAIMED WHERE dispatchStartedAt IS NULL` rows, preserving
+    // in-flight sends so their SMTP outcome (`SENT` + `sentAt` or `FAILED`/`UNKNOWN`) is recorded.
+    const started = await tx.send.updateMany({
+      where: { ...claimWhere, dispatchStartedAt: null },
+      data: { dispatchStartedAt: new Date() },
     });
-    return "deferred";
-  }
-  if (
-    freshRecipientState &&
-    ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"].includes(freshRecipientState.state)
-  ) {
-    await prisma.send.updateMany({
-      where: claimWhere,
-      data: { status: "CANCELLED", skipReason: `Recipient entered terminal state before dispatch: ${freshRecipientState.state}` },
-    });
-    return "skipped";
+    if (started && typeof started.count === "number" && started.count === 0) {
+      return "skipped" as const;
+    }
+    return "proceed" as const;
+  };
+
+  const gateOutcome =
+    typeof prisma.$transaction === "function"
+      ? await prisma.$transaction((tx) => runDispatchStartGate(tx))
+      : await runDispatchStartGate(prisma);
+  if (gateOutcome !== "proceed") {
+    return gateOutcome;
   }
 
   try {
@@ -990,12 +1207,17 @@ export async function sendOneDetailed(campaign: {
           data: { status: "FAILED", lastError: `Rejected: ${outcome.message}`, ...(outcome.badAddress ? { bouncedAt: new Date() } : {}) },
         });
         if (outcome.badAddress) {
-          await prisma.suppressionEntry.upsert({
-            where: { email: send.email },
-            update: {},
-            create: { email: send.email, reason: "HARD_BOUNCE", source: "smtp-rejection", campaignId: campaign.id, metadata: { message: outcome.message } },
+          await prisma.$transaction(async (tx) => {
+            await acquireEmailAndRecipientLocks(tx, campaign.id, send.email);
+            await upsertComplianceSuppression(tx, {
+              email: send.email,
+              reason: "HARD_BOUNCE",
+              source: "smtp-rejection",
+              campaignId: campaign.id,
+              metadata: { message: outcome.message },
+            });
+            await tx.sendEvent.create({ data: { sendId: send.id, type: "HARD_BOUNCE", occurredAt: new Date(), detail: { diagnostic: outcome.message, via: "smtp" } } });
           });
-          await prisma.sendEvent.create({ data: { sendId: send.id, type: "HARD_BOUNCE", occurredAt: new Date(), detail: { diagnostic: outcome.message, via: "smtp" } } });
         }
         break;
       case "temporary":
@@ -1003,7 +1225,10 @@ export async function sendOneDetailed(campaign: {
         break;
       case "not_sent":
         // Nothing left our side: put it back ONLY if we still own the claim, and stop the campaign
-        await prisma.send.updateMany({ where: claimWhere, data: { status: "PENDING", attempts: { decrement: 1 }, lastError: outcome.message } });
+        await prisma.send.updateMany({
+          where: claimWhere,
+          data: { status: "PENDING", dispatchStartedAt: null, attempts: { decrement: 1 }, lastError: outcome.message },
+        });
         await pauseCampaign(
           null,
           campaign.id,

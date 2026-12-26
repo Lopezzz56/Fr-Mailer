@@ -14,6 +14,8 @@ import {
 import { revalidateSendAuthority } from "./sender-identity.js";
 import { storedAttachments } from "./template-storage.js";
 import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
+import { isMeetingBooked } from "./conversation-service.js";
+import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
 import {
@@ -201,12 +203,40 @@ export async function onStepSent(
     return;
   }
 
-  // 3. Re-verify eligibility before scheduling next step
+  // 3. Re-verify eligibility (suppression + booked meeting) before scheduling next step
   const suppression = await db.suppressionEntry.findUnique({ where: { email: send.email } });
   if (suppression && (!suppression.expiresAt || suppression.expiresAt > new Date())) {
     await db.campaignRecipientState.updateMany({
       where: { campaignId: send.campaignId, email: send.email },
       data: { state: "SUPPRESSED", cancelledReason: "Suppression detected before next step", nextActionAt: null },
+    });
+    await markScheduled(db);
+    return;
+  }
+
+  const bookedConv = await db.conversation?.findUnique?.({
+    where: {
+      campaignId_recipientEmail: {
+        campaignId: send.campaignId,
+        recipientEmail: send.email.toLowerCase(),
+      },
+    },
+    select: { status: true, meetingStatus: true, meetingAt: true },
+  });
+  if (isMeetingBooked(bookedConv)) {
+    await db.campaignRecipientState.updateMany({
+      where: {
+        campaignId: send.campaignId,
+        email: send.email,
+        state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+      },
+      data: {
+        state: "CANCELLED",
+        pausedReason: "Meeting booked — follow-up stopped",
+        cancelledReason: "Meeting booked",
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
     });
     await markScheduled(db);
     return;
@@ -251,6 +281,7 @@ export async function onStepSent(
         lastMessageId: send.messageId,
       },
     });
+    await markScheduled(db);
     return;
   }
 
@@ -296,65 +327,169 @@ export async function onStepSent(
     ? "FOLLOW_UP_SCHEDULED"
     : "PAUSED";
 
-  // Create next Send record if one does not already exist
-  await db.send.upsert({
-    where: {
-      campaignId_email_stepIndex: {
-        campaignId: send.campaignId,
-        email: send.email,
-        stepIndex: nextStepIndex,
-      },
-    },
-    update: {},
-    create: {
-      id: nextSendId,
-      campaignId: send.campaignId,
-      mailboxId: mailbox?.accountId ?? campaign.mailboxId ?? null,
-      sentByUserId: campaign.createdById ?? null,
-      outreachIdentityId: campaign.outreachIdentityId ?? null,
-      contactId: send.contactId,
-      email: send.email,
-      subject: rendered.subject,
-      html: content.html,
-      text: content.text,
-      messageId: `<${nextSendId}@${domain}>`,
-      status: "PENDING",
-      stepIndex: nextStepIndex,
-      scheduledFor,
-      approvedAt,
-      inReplyToId: send.messageId,
-      templateId: nextStep.templateId,
-      templateVersion: nextStep.template.version,
-      attachments: storedAttachments(nextStep.template.attachments),
-      assignmentReason: `Sequence Step ${nextStepIndex}: ${nextStep.purpose}`,
-    },
-  });
+  // PR #6 concurrency coordination: acquire the shared per-(campaignId, email) advisory lock
+  // while re-checking recipient state + meeting status, creating the follow-up Send, and
+  // conditionally updating recipient state. Prevents a concurrent meeting booking from being
+  // overwritten or followed by a newly created sendable follow-up.
+  const commitFollowUp = async (tx: Tx | typeof prisma) => {
+    await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
 
-  // Update recipient state & durably mark followUpScheduledAt on the completed Send
-  await db.campaignRecipientState.upsert({
-    where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
-    update: {
-      state: stateVal,
-      currentStepIndex: send.stepIndex,
-      nextStepIndex,
-      nextActionAt: scheduledFor,
-      lastSentAt: send.sentAt,
-      lastMessageId: send.messageId,
-      pausedReason: mode === "MANUAL" ? "Manual mode — waiting for manual send" : null,
-    },
-    create: {
-      campaignId: send.campaignId,
-      contactId: send.contactId,
-      email: send.email,
-      state: stateVal,
-      currentStepIndex: send.stepIndex,
-      nextStepIndex,
-      nextActionAt: scheduledFor,
-      lastSentAt: send.sentAt,
-      lastMessageId: send.messageId,
-    },
-  });
-  await markScheduled(db);
+    // P1: Re-check campaign status under lock so a concurrent campaign cancellation
+    // cannot be followed by a newly created PENDING follow-up.
+    const freshCampaign = await tx.campaign?.findUnique?.({
+      where: { id: send.campaignId },
+      select: { status: true },
+    });
+    if (freshCampaign?.status === "CANCELLED") {
+      await tx.campaignRecipientState.updateMany({
+        where: {
+          campaignId: send.campaignId,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          cancelledReason: "Campaign cancelled",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await markScheduled(tx);
+      return;
+    }
+
+    // Re-check global suppression under the lock so a concurrent unsubscribe/suppression
+    // cannot be followed by a newly created sendable follow-up.
+    const freshSuppression = await tx.suppressionEntry?.findUnique?.({
+      where: { email: send.email },
+    });
+    if (freshSuppression && (!freshSuppression.expiresAt || freshSuppression.expiresAt > new Date())) {
+      await tx.campaignRecipientState.updateMany({
+        where: {
+          campaignId: send.campaignId,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "SUPPRESSED",
+          cancelledReason: "Suppression detected before next step",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await markScheduled(tx);
+      return;
+    }
+
+    const freshState = await tx.campaignRecipientState.findUnique({
+      where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
+    });
+    if (
+      freshState?.state === "REPLY_RECEIVED" ||
+      freshState?.state === "BOUNCED" ||
+      freshState?.state === "SUPPRESSED" ||
+      freshState?.state === "CANCELLED"
+    ) {
+      await markScheduled(tx);
+      return;
+    }
+
+    const freshConv = await tx.conversation?.findUnique?.({
+      where: {
+        campaignId_recipientEmail: {
+          campaignId: send.campaignId,
+          recipientEmail: send.email.toLowerCase(),
+        },
+      },
+      select: { status: true, meetingStatus: true, meetingAt: true },
+    });
+    if (isMeetingBooked(freshConv)) {
+      await tx.campaignRecipientState.updateMany({
+        where: {
+          campaignId: send.campaignId,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          pausedReason: "Meeting booked — follow-up stopped",
+          cancelledReason: "Meeting booked",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await markScheduled(tx);
+      return;
+    }
+
+    // Create next Send record if one does not already exist
+    await tx.send.upsert({
+      where: {
+        campaignId_email_stepIndex: {
+          campaignId: send.campaignId,
+          email: send.email,
+          stepIndex: nextStepIndex,
+        },
+      },
+      update: {},
+      create: {
+        id: nextSendId,
+        campaignId: send.campaignId,
+        mailboxId: mailbox?.accountId ?? campaign.mailboxId ?? null,
+        sentByUserId: campaign.createdById ?? null,
+        outreachIdentityId: campaign.outreachIdentityId ?? null,
+        contactId: send.contactId,
+        email: send.email,
+        subject: rendered.subject,
+        html: content.html,
+        text: content.text,
+        messageId: `<${nextSendId}@${domain}>`,
+        status: "PENDING",
+        stepIndex: nextStepIndex,
+        scheduledFor,
+        approvedAt,
+        inReplyToId: send.messageId,
+        templateId: nextStep.templateId,
+        templateVersion: nextStep.template.version,
+        attachments: storedAttachments(nextStep.template.attachments),
+        assignmentReason: `Sequence Step ${nextStepIndex}: ${nextStep.purpose}`,
+      },
+    });
+
+    // Update recipient state while holding the per-(campaignId, email) advisory lock.
+    // Because `freshState` was verified non-terminal under this same lock, no concurrent
+    // meeting-booking transaction can transition it to CANCELLED before commit.
+    await tx.campaignRecipientState.upsert({
+      where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
+      update: {
+        state: stateVal,
+        currentStepIndex: send.stepIndex,
+        nextStepIndex,
+        nextActionAt: scheduledFor,
+        lastSentAt: send.sentAt,
+        lastMessageId: send.messageId,
+        pausedReason: mode === "MANUAL" ? "Manual mode — waiting for manual send" : null,
+      },
+      create: {
+        campaignId: send.campaignId,
+        contactId: send.contactId,
+        email: send.email,
+        state: stateVal,
+        currentStepIndex: send.stepIndex,
+        nextStepIndex,
+        nextActionAt: scheduledFor,
+        lastSentAt: send.sentAt,
+        lastMessageId: send.messageId,
+      },
+    });
+    await markScheduled(tx);
+  };
+
+  if (db === prisma && typeof prisma.$transaction === "function") {
+    await prisma.$transaction((tx) => commitFollowUp(tx));
+  } else {
+    await commitFollowUp(db);
+  }
 }
 
 /**
@@ -434,42 +569,60 @@ export async function stopSequenceForRecipient(
   targetState: RecipientSequenceState = "CANCELLED",
   db: Tx | typeof prisma = prisma
 ): Promise<number> {
-  const { count } = await db.send.updateMany({
-    where: {
-      campaignId,
-      email,
-      status: { in: ["PENDING", "CLAIMED"] },
-      stepIndex: { gt: 0 },
-    },
-    data: {
-      status: "CANCELLED",
-      skipReason: reason,
-    },
-  });
+  const executeStop = async (tx: Tx | typeof prisma): Promise<number> => {
+    // Only cancel pre-dispatch follow-ups. In-flight sends (`status = 'CLAIMED' AND dispatchStartedAt IS NOT NULL`)
+    // have already passed the dispatch-start boundary and MUST be preserved so the worker can record SENT/sentAt.
+    // Updating CampaignRecipientState below still blocks all subsequent follow-up steps.
+    const { count } = await tx.send.updateMany({
+      where: {
+        campaignId,
+        email,
+        stepIndex: { gt: 0 },
+        OR: [
+          { status: "PENDING" },
+          { status: "CLAIMED", dispatchStartedAt: null },
+        ],
+      },
+      data: {
+        status: "CANCELLED",
+        skipReason: reason,
+      },
+    });
 
-  await db.campaignRecipientState.upsert({
-    where: { campaignId_email: { campaignId, email } },
-    update: {
-      state: targetState,
-      cancelledReason: reason,
-      nextActionAt: null,
-      nextStepIndex: null,
-      ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
-      ...(targetState === "BOUNCED" ? { bouncedAt: new Date() } : {}),
-      ...(targetState === "SUPPRESSED" ? { unsubscribedAt: new Date() } : {}),
-    },
-    create: {
-      campaignId,
-      email,
-      state: targetState,
-      cancelledReason: reason,
-      nextActionAt: null,
-      nextStepIndex: null,
-      ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
-    },
-  });
+    await tx.campaignRecipientState.upsert({
+      where: { campaignId_email: { campaignId, email } },
+      update: {
+        state: targetState,
+        cancelledReason: reason,
+        nextActionAt: null,
+        nextStepIndex: null,
+        ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
+        ...(targetState === "BOUNCED" ? { bouncedAt: new Date() } : {}),
+        ...(targetState === "SUPPRESSED" ? { unsubscribedAt: new Date() } : {}),
+      },
+      create: {
+        campaignId,
+        email,
+        state: targetState,
+        cancelledReason: reason,
+        nextActionAt: null,
+        nextStepIndex: null,
+        ...(targetState === "REPLY_RECEIVED" ? { repliedAt: new Date() } : {}),
+        ...(targetState === "BOUNCED" ? { bouncedAt: new Date() } : {}),
+        ...(targetState === "SUPPRESSED" ? { unsubscribedAt: new Date() } : {}),
+      },
+    });
 
-  return count;
+    return count;
+  };
+
+  if (db === prisma && typeof prisma.$transaction === "function") {
+    return prisma.$transaction(async (tx) => {
+      await acquireEmailAndRecipientLocks(tx, campaignId, email);
+      return executeStop(tx);
+    });
+  }
+  return executeStop(db);
 }
 
 /**
@@ -688,32 +841,78 @@ export async function stopAllPendingFollowUps(
   reason = "All follow-ups stopped by user",
   db: Tx | typeof prisma = prisma
 ): Promise<number> {
-  const { count } = await db.send.updateMany({
-    where: {
-      campaignId,
-      status: { in: ["PENDING", "CLAIMED"] },
-      stepIndex: { gt: 0 },
-    },
-    data: {
-      status: "CANCELLED",
-      skipReason: reason,
-    },
-  });
+  const executeStopAll = async (tx: Tx | typeof prisma): Promise<number> => {
+    // Acquire per-(campaignId, email) locks in deterministic sorted order for all affected
+    // recipients so stop-all serializes cleanly with onStepSent and dispatch-start.
+    const [pendingSends, activeStates] = await Promise.all([
+      tx.send.findMany({
+        where: {
+          campaignId,
+          stepIndex: { gt: 0 },
+          OR: [
+            { status: "PENDING" },
+            { status: "CLAIMED", dispatchStartedAt: null },
+          ],
+        },
+        select: { email: true },
+      }),
+      tx.campaignRecipientState.findMany({
+        where: {
+          campaignId,
+          state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+        },
+        select: { email: true },
+      }),
+    ]);
 
-  await db.campaignRecipientState.updateMany({
-    where: {
-      campaignId,
-      state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
-    },
-    data: {
-      state: "CANCELLED",
-      cancelledReason: reason,
-      nextActionAt: null,
-      nextStepIndex: null,
-    },
-  });
+    const sortedEmails = Array.from(
+      new Set([
+        ...pendingSends.map((s) => s.email.toLowerCase()),
+        ...activeStates.map((s) => s.email.toLowerCase()),
+      ])
+    ).sort();
+    for (const email of sortedEmails) {
+      await acquireEmailAndRecipientLocks(tx, campaignId, email);
+    }
 
-  return count;
+    // Cancel only PENDING and pre-dispatch CLAIMED rows (`dispatchStartedAt IS NULL`).
+    // In-flight sends (`dispatchStartedAt IS NOT NULL`) are preserved so SMTP outcomes
+    // record SENT + sentAt honestly, while terminal recipient state below stops future steps.
+    const { count } = await tx.send.updateMany({
+      where: {
+        campaignId,
+        stepIndex: { gt: 0 },
+        OR: [
+          { status: "PENDING" },
+          { status: "CLAIMED", dispatchStartedAt: null },
+        ],
+      },
+      data: {
+        status: "CANCELLED",
+        skipReason: reason,
+      },
+    });
+
+    await tx.campaignRecipientState.updateMany({
+      where: {
+        campaignId,
+        state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+      },
+      data: {
+        state: "CANCELLED",
+        cancelledReason: reason,
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
+    });
+
+    return count;
+  };
+
+  if (db === prisma && typeof prisma.$transaction === "function") {
+    return prisma.$transaction((tx) => executeStopAll(tx));
+  }
+  return executeStopAll(db);
 }
 
 /**

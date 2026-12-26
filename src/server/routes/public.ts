@@ -7,6 +7,9 @@ import prisma from "../db.js";
 import { asyncHandler } from "../middleware/error-handler.js";
 import { escapeHtml } from "../../shared/merge.js";
 import { verifyUnsubscribeToken } from "../services/unsubscribe.js";
+import { stopSequenceForRecipient } from "../services/sequence-service.js";
+import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
+import { upsertComplianceSuppression } from "../lib/suppression.js";
 import { brandMarkSvg } from "../lib/brand.js";
 
 export const publicRouter = Router();
@@ -76,22 +79,63 @@ publicRouter.post(
     if (found.kind === "test") return page(res, 200, "Test email", TEST);
     const { send } = found;
 
-    if (!send.unsubscribedAt) {
-      const now = new Date();
-      const oneClick =
-        req.body?.["List-Unsubscribe"] === "One-Click" ||
-        req.get("List-Unsubscribe") === "One-Click";
-      await prisma.$transaction([
-        prisma.send.update({ where: { id: send.id }, data: { unsubscribedAt: now } }),
-        prisma.sendEvent.create({ data: { sendId: send.id, type: "UNSUBSCRIBE", occurredAt: now, detail: { via: oneClick ? "one-click" : "page" } } }),
-        prisma.suppressionEntry.upsert({
-          where: { email: send.email },
-          update: {},
-          create: { email: send.email, reason: "UNSUBSCRIBE", source: oneClick ? "one-click" : "unsubscribe-page", campaignId: send.campaignId },
-        }),
-        prisma.auditLog.create({ data: { action: "suppression.add", entityType: "Send", entityId: send.id, metadata: { email: send.email, reason: "UNSUBSCRIBE" } } }),
-      ]);
-    }
+    const now = new Date();
+    const oneClick =
+      req.body?.["List-Unsubscribe"] === "One-Click" ||
+      req.get("List-Unsubscribe") === "One-Click";
+
+    // Coordinate with follow-up creation (`onStepSent`) and SMTP dispatch-start (`sendOneDetailed`)
+    // using the canonical lock order: suppression(email) -> recipient(campaignId, email).
+    await prisma.$transaction(async (tx) => {
+      await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
+      const fresh = await tx.send.findUnique({
+        where: { id: send.id },
+        select: { id: true, unsubscribedAt: true, campaignId: true, email: true },
+      });
+      if (!fresh) return;
+
+      if (!fresh.unsubscribedAt) {
+        await tx.send.update({ where: { id: fresh.id }, data: { unsubscribedAt: now } });
+        await tx.sendEvent.create({
+          data: {
+            sendId: fresh.id,
+            type: "UNSUBSCRIBE",
+            occurredAt: now,
+            detail: { via: oneClick ? "one-click" : "page" },
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            action: "suppression.add",
+            entityType: "Send",
+            entityId: fresh.id,
+            metadata: { email: fresh.email, reason: "UNSUBSCRIBE" },
+          },
+        });
+      }
+
+      // Always enforce global UNSUBSCRIBE suppression even if send.unsubscribedAt was
+      // already set (e.g. Founder explicitly re-enabled the address and the recipient
+      // resubmitted the original unsubscribe link). Never downgrades HARD_BOUNCE or
+      // SPAM_COMPLAINT and remains idempotent on repeated POSTs.
+      await upsertComplianceSuppression(tx, {
+        email: fresh.email,
+        reason: "UNSUBSCRIBE",
+        source: oneClick ? "one-click" : "unsubscribe-page",
+        campaignId: fresh.campaignId,
+        metadata: { via: oneClick ? "one-click" : "page" },
+      });
+
+      // Always idempotently stop the sequence and cancel any PENDING/CLAIMED follow-ups
+      // for this campaign + recipient. Historical SENT rows and events are preserved.
+      await stopSequenceForRecipient(
+        fresh.campaignId,
+        fresh.email,
+        "Recipient unsubscribed",
+        "SUPPRESSED",
+        tx
+      );
+    });
     page(
       res,
       200,

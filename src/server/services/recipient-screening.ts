@@ -7,6 +7,7 @@ import type { Request } from "express";
 import prisma from "../db.js";
 import { AppError } from "../middleware/error-handler.js";
 import { audit } from "../lib/audit.js";
+import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import {
   ACTIVE_CONVERSATION_STATUSES,
   GENUINELY_ACTIVE_CAMPAIGN_STATUSES,
@@ -455,54 +456,133 @@ export async function screenCampaignRecipients(
     });
   }
 
-  // Batch-insert new screening rows (eliminates N+1 sequential upserts)
+  // Coordinate ALL screening writes (createMany, update, deleteMany) under deterministic sorted
+  // per-(campaignId, email) advisory locks so concurrent rescreen, EXCLUDE, ACKNOWLEDGE,
+  // OVERRIDE, removal, and re-add operations cannot overwrite newer decisions or produce
+  // inconsistent state.
   const toCreate = computed.filter((c) => c.needsCreate);
-  for (let i = 0; i < toCreate.length; i += 500) {
-    const chunk = toCreate.slice(i, i + 500);
-    await db.campaignRecipientScreening.createMany({
-      data: chunk.map((c) => ({
-        campaignId: campaign.id,
-        contactId: c.contact.id,
-        email: c.contact.email,
-        severity: c.classification.severity,
-        category: c.classification.category,
-        reason: c.classification.reason,
-        evidenceHash: c.evidenceHash,
-        evidence: c.evidence as unknown as Prisma.InputJsonValue,
-        campaignPurpose: currentPurpose,
-        decision: c.classification.severity === "HARD_BLOCK" ? "EXCLUDE" : null,
-        stale: false,
-        screenedAt: now,
-      })),
-      skipDuplicates: true,
-    });
-  }
-
-  // Batch-update ONLY changed screening rows (skips untouched rows completely)
   const toUpdate = computed.filter((c) => c.needsUpdate && c.prev);
-  if (toUpdate.length > 0) {
-    for (let i = 0; i < toUpdate.length; i += 200) {
-      const chunk = toUpdate.slice(i, i + 200);
-      await Promise.all(
-        chunk.map((c) =>
-          db.campaignRecipientScreening.update({
-            where: { id: c.prev!.id },
-            data: {
-              contactId: c.contact.id,
-              severity: c.classification.severity,
-              category: c.classification.category,
-              reason: c.classification.reason,
-              evidenceHash: c.evidenceHash,
-              evidence: c.evidence as unknown as Prisma.InputJsonValue,
-              campaignPurpose: currentPurpose,
-              decision: c.persistedDecision,
-              stale: c.stale,
-              screenedAt: now,
-            },
-          })
-        )
-      );
+  const removedEmails = existingRows
+    .map((r) => r.email)
+    .filter((em) => !activeEmails.has(em.toLowerCase()));
+
+  const runScreeningWrites = async (tx: Prisma.TransactionClient | PrismaClient) => {
+    const affectedEmails = Array.from(
+      new Set([
+        ...toCreate.map((c) => c.emailLower),
+        ...toUpdate.map((c) => c.emailLower),
+        ...removedEmails.map((em) => em.toLowerCase()),
+      ])
+    ).sort();
+    for (const email of affectedEmails) {
+      await acquireRecipientLock(tx as typeof prisma, campaign.id, email);
     }
+
+    // Batch-insert new screening rows (skipDuplicates preserves any concurrent row)
+    for (let i = 0; i < toCreate.length; i += 500) {
+      const chunk = toCreate.slice(i, i + 500);
+      await tx.campaignRecipientScreening.createMany({
+        data: chunk.map((c) => ({
+          campaignId: campaign.id,
+          contactId: c.contact.id,
+          email: c.contact.email,
+          severity: c.classification.severity,
+          category: c.classification.category,
+          reason: c.classification.reason,
+          evidenceHash: c.evidenceHash,
+          evidence: c.evidence as unknown as Prisma.InputJsonValue,
+          campaignPurpose: currentPurpose,
+          decision: c.classification.severity === "HARD_BLOCK" ? "EXCLUDE" : null,
+          stale: false,
+          screenedAt: now,
+        })),
+        skipDuplicates: true,
+      });
+    }
+
+    // Re-read changed rows under lock and preserve ALL explicit user decisions
+    // (EXCLUDE, ACKNOWLEDGE, OVERRIDE), applying evidence freshness checks accurately.
+    if (toUpdate.length > 0) {
+      const freshRows = await tx.campaignRecipientScreening.findMany({
+        where: { id: { in: toUpdate.map((c) => c.prev!.id) } },
+        select: {
+          id: true,
+          decision: true,
+          decidedEvidenceHash: true,
+          decidedPurpose: true,
+        },
+      });
+      const freshById = new Map(freshRows.map((r) => [r.id, r]));
+
+      for (let i = 0; i < toUpdate.length; i += 200) {
+        const chunk = toUpdate.slice(i, i + 200);
+        await Promise.all(
+          chunk.map((c) => {
+            const fresh = freshById.get(c.prev!.id);
+            const latestDecision = (fresh?.decision ?? null) as ScreeningDecision | null;
+            let safeDecision: ScreeningDecision | null = c.persistedDecision;
+            let safeStale = c.stale;
+
+            if (c.classification.severity === "HARD_BLOCK") {
+              safeDecision = "EXCLUDE";
+              safeStale = false;
+            } else if (latestDecision === "EXCLUDE") {
+              safeDecision = "EXCLUDE";
+              safeStale = false;
+            } else if (latestDecision === "ACKNOWLEDGE" || latestDecision === "OVERRIDE") {
+              safeDecision = latestDecision;
+              safeStale = isDecisionStale({
+                decision: latestDecision,
+                decidedEvidenceHash: fresh?.decidedEvidenceHash ?? null,
+                decidedPurpose: (fresh?.decidedPurpose as CampaignOutreachType | null) ?? null,
+                currentEvidenceHash: c.evidenceHash,
+                currentPurpose,
+              });
+            }
+
+            return tx.campaignRecipientScreening.update({
+              where: { id: c.prev!.id },
+              data: {
+                contactId: c.contact.id,
+                severity: c.classification.severity,
+                category: c.classification.category,
+                reason: c.classification.reason,
+                evidenceHash: c.evidenceHash,
+                evidence: c.evidence as unknown as Prisma.InputJsonValue,
+                campaignPurpose: currentPurpose,
+                decision: safeDecision,
+                stale: safeStale,
+                screenedAt: now,
+              },
+            });
+          })
+        );
+      }
+    }
+
+    // Re-verify removed emails are still absent from the campaign list under lock
+    if (removedEmails.length > 0) {
+      const readded = await tx.listMembership.findMany({
+        where: {
+          contactListId: campaign.contactListId,
+          contact: { email: { in: removedEmails } },
+        },
+        select: { contact: { select: { email: true } } },
+      });
+      const readdedSet = new Set(readded.map((m) => m.contact.email.toLowerCase()));
+      const safeToDelete = removedEmails.filter((em) => !readdedSet.has(em.toLowerCase()));
+      if (safeToDelete.length > 0) {
+        await tx.campaignRecipientScreening.deleteMany({
+          where: { campaignId: campaign.id, email: { in: safeToDelete } },
+        });
+      }
+    }
+  };
+
+  if (db === prisma && typeof prisma.$transaction === "function") {
+    await prisma.$transaction((tx) => runScreeningWrites(tx));
+  } else {
+    await runScreeningWrites(db);
   }
 
   // Fetch IDs for newly inserted rows in a single query
@@ -591,15 +671,7 @@ export async function screenCampaignRecipients(
     });
   }
 
-  // Remove orphaned screening rows for contacts no longer in the list
-  const removedEmails = existingRows
-    .map((r) => r.email)
-    .filter((em) => !activeEmails.has(em.toLowerCase()));
-  if (removedEmails.length > 0) {
-    await db.campaignRecipientScreening.deleteMany({
-      where: { campaignId: campaign.id, email: { in: removedEmails } },
-    });
-  }
+  // Screening rows for removed emails were already deleted under lock above.
 
   return { campaignId: campaign.id, campaignPurpose: currentPurpose, summary, rows };
 }
@@ -666,6 +738,15 @@ export async function applyScreeningDecisions(
 
   await prisma.$transaction(
     async (tx) => {
+      // Coordinate screening decisions with SMTP dispatch-start using deterministic sorted
+      // per-(campaignId, email) advisory locks to prevent deadlocks on bulk updates.
+      const lockEmails = Array.from(
+        new Set(eligibleTargets.map((r) => r.email.toLowerCase().trim()))
+      ).sort();
+      for (const email of lockEmails) {
+        await acquireRecipientLock(tx, campaignId, email);
+      }
+
       for (const [evidenceHash, batchEmails] of byHash.entries()) {
         for (let i = 0; i < batchEmails.length; i += 500) {
           await tx.campaignRecipientScreening.updateMany({
@@ -757,13 +838,22 @@ export async function rescreenCampaignsForList(contactListId: string): Promise<{
  * Checks hard blocks and blocks (excluding current campaign), honoring ONLY valid non-stale
  * Founder/Founder Office overrides bound to the current evidence snapshot.
  */
-export async function checkPreSendScreening(params: {
-  campaignId: string;
-  campaignOwnerId: string | null;
-  campaignPurpose: CampaignOutreachType;
-  email: string;
-}): Promise<{ allowed: true } | { allowed: false; reason: string; category: ScreeningCategory; severity: ScreeningSeverity }> {
-  const evidenceMap = await loadScreeningEvidenceBatch(prisma, {
+/**
+ * Transaction-aware pre-send screening check shared between the initial pre-send guard
+ * and the locked final dispatch-start gate in `send-worker.ts`.
+ * Enforces hard blocks, explicit EXCLUDE, BLOCK requiring non-stale OVERRIDE, and
+ * default-excluded warnings requiring non-stale ACKNOWLEDGE or OVERRIDE.
+ */
+export async function checkPreSendScreeningWithClient(
+  db: PrismaClient | Prisma.TransactionClient,
+  params: {
+    campaignId: string;
+    campaignOwnerId: string | null;
+    campaignPurpose: CampaignOutreachType;
+    email: string;
+  }
+): Promise<{ allowed: true } | { allowed: false; reason: string; category: ScreeningCategory; severity: ScreeningSeverity }> {
+  const evidenceMap = await loadScreeningEvidenceBatch(db, {
     emails: [params.email],
     currentCampaignId: params.campaignId,
     currentCampaignOwnerId: params.campaignOwnerId,
@@ -780,7 +870,7 @@ export async function checkPreSendScreening(params: {
   // Load the campaign's OWN stored screening decision for EVERY severity (not just BLOCK).
   // Respects explicit EXCLUDE decisions, default-excluded warnings (e.g. PREVIOUSLY_REPLIED),
   // stale decisions, and non-overridable hard blocks.
-  const stored = await prisma.campaignRecipientScreening.findUnique({
+  const stored = await db.campaignRecipientScreening.findUnique({
     where: { campaignId_email: { campaignId: params.campaignId, email: params.email } },
     select: {
       decision: true,
@@ -854,6 +944,15 @@ export async function checkPreSendScreening(params: {
   }
 
   return { allowed: true };
+}
+
+export async function checkPreSendScreening(params: {
+  campaignId: string;
+  campaignOwnerId: string | null;
+  campaignPurpose: CampaignOutreachType;
+  email: string;
+}): Promise<{ allowed: true } | { allowed: false; reason: string; category: ScreeningCategory; severity: ScreeningSeverity }> {
+  return checkPreSendScreeningWithClient(prisma, params);
 }
 
 /**

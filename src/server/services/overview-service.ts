@@ -240,12 +240,13 @@ export async function getOverviewData(filters: OverviewFilterQuery = { dateRange
           c."campaignId",
           COUNT(*) FILTER (
             WHERE (c."status" IN ('INTERESTED', 'MEETING_COORDINATION', 'MEETING_SCHEDULED')
-                   OR c."meetingAt" IS NOT NULL
+                   OR (c."meetingAt" IS NOT NULL AND COALESCE(c."meetingStatus"::text, '') <> 'CANCELLED')
                    OR (c."sentiment" = 'POSITIVE' AND c."status" NOT IN ('NOT_INTERESTED', 'CLOSED')))
               AND c."lastMessageAt" >= ${start} AND c."lastMessageAt" < ${end}
           ) AS "positiveReplies",
           COUNT(*) FILTER (
-            WHERE (c."status" = 'MEETING_SCHEDULED' OR c."meetingAt" IS NOT NULL)
+            WHERE (c."status" = 'MEETING_SCHEDULED' OR c."meetingStatus"::text IN ('BOOKED', 'HELD') OR c."meetingAt" IS NOT NULL)
+              AND COALESCE(c."meetingStatus"::text, '') <> 'CANCELLED'
               AND c."lastMessageAt" >= ${start} AND c."lastMessageAt" < ${end}
           ) AS "meetingsBooked"
         FROM conversations c
@@ -255,12 +256,13 @@ export async function getOverviewData(filters: OverviewFilterQuery = { dateRange
         SELECT
           COUNT(*) FILTER (
             WHERE (c."status" IN ('INTERESTED', 'MEETING_COORDINATION', 'MEETING_SCHEDULED')
-                   OR c."meetingAt" IS NOT NULL
+                   OR (c."meetingAt" IS NOT NULL AND COALESCE(c."meetingStatus"::text, '') <> 'CANCELLED')
                    OR (c."sentiment" = 'POSITIVE' AND c."status" NOT IN ('NOT_INTERESTED', 'CLOSED')))
               AND c."lastMessageAt" >= ${prevStart} AND c."lastMessageAt" < ${prevEnd}
           ) AS "positiveReplies",
           COUNT(*) FILTER (
-            WHERE (c."status" = 'MEETING_SCHEDULED' OR c."meetingAt" IS NOT NULL)
+            WHERE (c."status" = 'MEETING_SCHEDULED' OR c."meetingStatus"::text IN ('BOOKED', 'HELD') OR c."meetingAt" IS NOT NULL)
+              AND COALESCE(c."meetingStatus"::text, '') <> 'CANCELLED'
               AND c."lastMessageAt" >= ${prevStart} AND c."lastMessageAt" < ${prevEnd}
           ) AS "meetingsBooked"
         FROM conversations c

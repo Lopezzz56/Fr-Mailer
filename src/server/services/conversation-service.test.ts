@@ -12,6 +12,11 @@ import {
 describe("Conversation & Outreach Operations Service", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
+      typeof arg === "function" ? arg(prisma) : Promise.all(arg)
+    );
+    vi.spyOn(prisma.send, "updateMany").mockResolvedValue({ count: 0 } as any);
+    vi.spyOn(prisma.campaignRecipientState, "updateMany").mockResolvedValue({ count: 0 } as any);
   });
 
   describe("1. Conversation Foundation & Creation", () => {

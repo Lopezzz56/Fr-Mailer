@@ -3,7 +3,12 @@ import "dotenv/config";
 import { env, liveSendingBlocker, smtpConfigured } from "./config.js";
 import { createApp } from "./app.js";
 import prisma from "./db.js";
-import { recoverInterruptedSends, SendWorker } from "./services/send-worker.js";
+import {
+  recoverInterruptedSends,
+  SendWorker,
+  STALE_DISPATCH_STARTED_MS,
+  STALE_PRE_DISPATCH_MS,
+} from "./services/send-worker.js";
 import { InboxMonitor } from "./services/inbox-monitor.js";
 import { closeTransport } from "./services/mailer.js";
 
@@ -15,7 +20,9 @@ const inbox = new InboxMonitor();
 
 async function main() {
   await prisma.$connect();
-  const recovered = await recoverInterruptedSends();
+  // Use explicit stale cutoffs so a restarting instance cannot mark another active
+  // instance's in-flight SMTP dispatch (or fresh pre-dispatch claim) as UNKNOWN.
+  const recovered = await recoverInterruptedSends(STALE_PRE_DISPATCH_MS, STALE_DISPATCH_STARTED_MS);
   if (recovered) console.warn(`[worker] ${recovered} message(s) were interrupted mid-send last time; marked UNKNOWN for review.`);
 
   const server = createApp().listen(env.PORT, env.HOST, () => {

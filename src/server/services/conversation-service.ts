@@ -11,6 +11,7 @@ import { invalidateScreeningForEmail } from "./recipient-screening.js";
 import type { MeetingStatus } from "../../shared/screening.js";
 import type { SessionUser } from "../../shared/auth.js";
 import { extractNewReplyContent } from "../../shared/email-cleaner.js";
+import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import type {
   ConversationDto,
   ConversationMessageDto,
@@ -513,6 +514,21 @@ export async function sendInAppReply(params: {
 }
 
 /**
+ * Canonical definition of a booked meeting on a Conversation.
+ * A cancelled meeting (`meetingStatus === "CANCELLED"`) is NOT considered booked,
+ * and cancelling a meeting never restarts a previously stopped sequence.
+ */
+export function isMeetingBooked(
+  conv: { status?: string | null; meetingStatus?: string | null; meetingAt?: Date | string | null } | null | undefined
+): boolean {
+  if (!conv) return false;
+  if (conv.meetingStatus === "CANCELLED") return false;
+  if (conv.status === "MEETING_SCHEDULED") return true;
+  if (conv.meetingStatus === "BOOKED" || conv.meetingStatus === "HELD") return true;
+  return Boolean(conv.meetingAt);
+}
+
+/**
  * Updates operational status, next action, meeting, or outcome.
  */
 export async function updateConversation(
@@ -529,27 +545,85 @@ export async function updateConversation(
     sentiment?: string | null;
   }
 ) {
-  const updated = await prisma.conversation.update({
-    where: { id: conversationId },
-    data: {
-      ...(input.status !== undefined ? { status: input.status } : {}),
-      ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {}),
-      ...(input.nextActionDueAt !== undefined ? { nextActionDueAt: input.nextActionDueAt } : {}),
-      ...(input.ownerId !== undefined ? { ownerId: input.ownerId } : {}),
-      ...(input.meetingAt !== undefined ? { meetingAt: input.meetingAt } : {}),
-      ...(input.meetingStatus !== undefined ? { meetingStatus: input.meetingStatus } : {}),
-      ...(input.meetingNotes !== undefined ? { meetingNotes: input.meetingNotes } : {}),
-      ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
-      ...(input.sentiment !== undefined ? { sentiment: input.sentiment } : {}),
-      updatedAt: new Date(),
-    },
-    include: {
-      messages: { orderBy: { sentAt: "asc" } },
-      campaign: { select: { id: true, name: true } },
-      contact: { select: { id: true, firstName: true, lastName: true } },
-      owner: { select: { id: true, name: true, email: true } },
-    },
-  });
+  const applyUpdateAndStopFollowUps = async (db: typeof prisma | Prisma.TransactionClient) => {
+    const existing = await db.conversation.findUnique?.({
+      where: { id: conversationId },
+      select: { id: true, campaignId: true, recipientEmail: true, status: true },
+    });
+    if (existing) {
+      await acquireRecipientLock(db, existing.campaignId, existing.recipientEmail);
+    }
+
+    // Keep conversation.status and meetingStatus consistent when a booked meeting is cancelled.
+    // Never automatically restart a stopped sequence.
+    const nextStatus =
+      input.status !== undefined
+        ? input.status
+        : input.meetingStatus === "CANCELLED" && existing?.status === "MEETING_SCHEDULED"
+        ? "CLOSED"
+        : undefined;
+
+    const conv = await db.conversation.update({
+      where: { id: conversationId },
+      data: {
+        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+        ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {}),
+        ...(input.nextActionDueAt !== undefined ? { nextActionDueAt: input.nextActionDueAt } : {}),
+        ...(input.ownerId !== undefined ? { ownerId: input.ownerId } : {}),
+        ...(input.meetingAt !== undefined ? { meetingAt: input.meetingAt } : {}),
+        ...(input.meetingStatus !== undefined ? { meetingStatus: input.meetingStatus } : {}),
+        ...(input.meetingNotes !== undefined ? { meetingNotes: input.meetingNotes } : {}),
+        ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
+        ...(input.sentiment !== undefined ? { sentiment: input.sentiment } : {}),
+        updatedAt: new Date(),
+      },
+      include: {
+        messages: { orderBy: { sentAt: "asc" } },
+        campaign: { select: { id: true, name: true } },
+        contact: { select: { id: true, firstName: true, lastName: true } },
+        owner: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // When a meeting becomes booked, atomically stop remaining pending follow-ups for this
+    // exact campaign + recipient. Never touch sent history, unrelated recipients, or other
+    // campaigns. Cancelling a meeting NEVER restarts a stopped sequence.
+    if (isMeetingBooked(conv)) {
+      await db.send?.updateMany?.({
+        where: {
+          campaignId: conv.campaignId,
+          email: conv.recipientEmail,
+          status: "PENDING",
+          stepIndex: { gt: 0 },
+        },
+        data: {
+          status: "CANCELLED",
+          skipReason: "Meeting booked — follow-up stopped",
+        },
+      });
+      await db.campaignRecipientState?.updateMany?.({
+        where: {
+          campaignId: conv.campaignId,
+          email: conv.recipientEmail,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          nextActionAt: null,
+          nextStepIndex: null,
+          pausedReason: "Meeting booked — follow-up stopped",
+          cancelledReason: "Meeting booked",
+        },
+      });
+    }
+
+    return conv;
+  };
+
+  const updated =
+    typeof prisma.$transaction === "function"
+      ? await prisma.$transaction((tx) => applyUpdateAndStopFollowUps(tx))
+      : await applyUpdateAndStopFollowUps(prisma);
 
   // Sync the latest REPLY SendEvent if initialSendId is present
   if (updated.initialSendId && prisma.sendEvent?.findFirst) {
@@ -559,7 +633,8 @@ export async function updateConversation(
         updated.status === "MEETING_COORDINATION" ||
         updated.status === "MEETING_SCHEDULED" ||
         Boolean(updated.meetingAt);
-      const isMeeting = updated.status === "MEETING_SCHEDULED" || Boolean(updated.meetingAt);
+      const isMeeting = isMeetingBooked(updated);
+      const isMeetingCancelled = updated.meetingStatus === "CANCELLED";
       const isDeclined = updated.status === "NOT_INTERESTED" || updated.status === "CLOSED";
 
       const replyEvent = await prisma.sendEvent.findFirst({
@@ -576,7 +651,11 @@ export async function updateConversation(
               ...detail,
               classification: isDeclined ? "NEGATIVE" : isPositive ? "POSITIVE" : detail.classification,
               meetingBooked: isMeeting,
-              meetingOutcome: isMeeting ? "BOOKED" : detail.meetingOutcome,
+              meetingOutcome: isMeeting
+                ? "BOOKED"
+                : isMeetingCancelled
+                ? "CANCELLED"
+                : detail.meetingOutcome,
               userOutcome: input.outcome ?? detail.userOutcome,
               conversationStatus: updated.status,
             },

@@ -88,6 +88,29 @@ export function buildApprovedSequenceSnapshot(params: {
   };
 }
 
+/**
+ * Schedule source of truth:
+ * - Before approval: `Campaign.scheduleConfig`.
+ * - After approval: `Campaign.approvedSequenceSnapshot.scheduleConfig` (kept atomically in sync
+ *   with `Campaign.scheduleConfig` by `startCampaign` and `rescheduleRemainingCampaign`).
+ * - Legacy campaigns without a snapshot: `Campaign.scheduleConfig`.
+ *
+ * `approvedSequenceSnapshot.steps` (template content, subject, body, attachments, versions,
+ * step order, purpose, subjectMode) remains immutable across start and reschedule operations.
+ */
+export function updateSnapshotScheduleConfig(
+  raw: unknown,
+  scheduleConfig: CampaignScheduleConfig
+): ApprovedSequenceSnapshot | null {
+  const existing = parseApprovedSequenceSnapshot(raw);
+  if (!existing) return null;
+  const clonedSchedule = JSON.parse(JSON.stringify(scheduleConfig)) as CampaignScheduleConfig;
+  return {
+    ...existing,
+    scheduleConfig: clonedSchedule,
+  };
+}
+
 export function parseApprovedSequenceSnapshot(raw: unknown): ApprovedSequenceSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
   const candidate = raw as Partial<ApprovedSequenceSnapshot>;

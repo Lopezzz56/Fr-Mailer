@@ -11,6 +11,12 @@ describe("Follow-up Sequence End-to-End Workflow & Safeguards", () => {
     const template0Id = "tpl-step-0";
     const template1Id = "tpl-step-1";
 
+    vi.spyOn(prisma.conversation, "findUnique").mockResolvedValue(null);
+    vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
+      typeof arg === "function" ? arg(prisma) : Promise.all(arg)
+    );
+    vi.spyOn(prisma, "$executeRaw").mockResolvedValue(1 as any);
+
     // 1. Setup mock campaign with Approval Required mode and 2 sequence steps
     (vi.spyOn(prisma.campaign, "findUnique") as any).mockImplementation(async () => {
       return {
@@ -175,6 +181,9 @@ describe("Follow-up Sequence End-to-End Workflow & Safeguards", () => {
     // 4. Test Reply Stopping Rule
     const updateManySendsSpy = vi.spyOn(prisma.send, "updateMany").mockResolvedValue({ count: 1 });
     const upsertStateSpy = vi.spyOn(prisma.campaignRecipientState, "upsert").mockResolvedValue({} as any);
+    vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
+      typeof arg === "function" ? arg(prisma) : Promise.all(arg)
+    );
 
     const cancelledCount = await stopSequenceForRecipient(
       campaignId,
@@ -188,8 +197,11 @@ describe("Follow-up Sequence End-to-End Workflow & Safeguards", () => {
       where: {
         campaignId,
         email: recipientEmail,
-        status: { in: ["PENDING", "CLAIMED"] },
         stepIndex: { gt: 0 },
+        OR: [
+          { status: "PENDING" },
+          { status: "CLAIMED", dispatchStartedAt: null },
+        ],
       },
       data: {
         status: "CANCELLED",

@@ -1,0 +1,21 @@
+-- Additive, rerunnable migration for PR #6 Critical 3:
+-- Distinguishes pre-dispatch CLAIMED rows (`dispatchStartedAt IS NULL`) from
+-- in-flight SMTP dispatches (`dispatchStartedAt IS NOT NULL`).
+--
+-- STOP-THE-LINE DEPLOYMENT PROCEDURE (Mixed old/new workers are NOT safe!):
+--   1. Pause external cron / worker ticks and set ALLOW_LIVE_SENDING=false.
+--   2. Wait for all running OLD workers to finish or exit (drain window).
+--   3. Apply this migration via `npx prisma migrate deploy`.
+--   4. Inspect any legacy CLAIMED rows (`dispatchStartedAt IS NULL`):
+--        SELECT id, "campaignId", email, "claimedAt", "updatedAt"
+--        FROM sends WHERE status = 'CLAIMED';
+--      Legacy rows must NOT be silently marked SENT or auto-resent.
+--      After verifying old workers are stopped, transition any ambiguous legacy
+--      CLAIMED rows to UNKNOWN for manual review against the mailbox Sent folder:
+--        UPDATE sends
+--           SET status = 'UNKNOWN',
+--               "lastError" = 'Legacy in-flight send drained during dispatchStartedAt rollout.'
+--         WHERE status = 'CLAIMED' AND "dispatchStartedAt" IS NULL;
+--   5. Deploy the new application code and confirm health.
+--   6. Re-enable worker ticks / ALLOW_LIVE_SENDING=true.
+ALTER TABLE "sends" ADD COLUMN IF NOT EXISTS "dispatchStartedAt" TIMESTAMPTZ;

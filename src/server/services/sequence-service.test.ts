@@ -139,6 +139,11 @@ describe("Follow-up Sequence Service", () => {
         updatedAt: new Date(),
       });
 
+      vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
+        typeof arg === "function" ? arg(prisma) : Promise.all(arg)
+      );
+      vi.spyOn(prisma, "$executeRaw").mockResolvedValue(1 as any);
+
       const cancelledCount = await stopSequenceForRecipient(
         mockCampaignId,
         mockEmail,
@@ -151,8 +156,11 @@ describe("Follow-up Sequence Service", () => {
         where: {
           campaignId: mockCampaignId,
           email: mockEmail,
-          status: { in: ["PENDING", "CLAIMED"] },
           stepIndex: { gt: 0 },
+          OR: [
+            { status: "PENDING" },
+            { status: "CLAIMED", dispatchStartedAt: null },
+          ],
         },
         data: {
           status: "CANCELLED",

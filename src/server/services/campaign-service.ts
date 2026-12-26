@@ -28,7 +28,8 @@ import {
   type SequenceStepTemplateEntry,
 } from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
-import { buildApprovedSequenceSnapshot } from "./sequence-snapshot.js";
+import { buildApprovedSequenceSnapshot, updateSnapshotScheduleConfig } from "./sequence-snapshot.js";
+import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
@@ -486,9 +487,14 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       ),
     })),
   ].sort((a, b) => a.email.localeCompare(b.email));
-  // P0 #4: Fold the COMPLETE sequence configuration (step indices, template IDs/versions/content,
-  // attachments, subject mode, delays) and scheduleConfig (windows, timezone, endDate) into contentHash
-  // so ANY change after review invalidates stale approval and requires re-review.
+  // Approval hash policy (PR #6):
+  // `contentHash` (stored as `approvedSequenceSnapshot.approvalHash`) covers IMMUTABLE
+  // campaign content & recipient identity ONLY: step indices, template IDs/versions/content,
+  // attachments, subjectMode, customSubject, purpose, and recipient pairs.
+  // Mutable operational schedule (`scheduleConfig`: timezone, initialSendAt, allowedDays,
+  // preferredTime, endDate, and step timing delays) is intentionally excluded from `contentHash`
+  // so post-approval start/reschedule operations can update the schedule atomically with an
+  // audit log entry WITHOUT falsifying or invalidating the immutable content approval hash.
   const sequenceFingerprint = [...campaign.sequenceSteps]
     .sort((a, b) => a.stepIndex - b.stepIndex)
     .map((st) => ({
@@ -503,8 +509,6 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
         .sort(),
       subjectMode: st.subjectMode,
       customSubject: st.customSubject,
-      delayDays: st.delayDays,
-      delayBusinessDaysOnly: st.delayBusinessDaysOnly,
     }));
 
   work.review.contentHash = hashString(
@@ -512,7 +516,6 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       base: work.review.contentHash,
       purpose: campaign.outreachType,
       sequence: sequenceFingerprint,
-      scheduleConfig: campaign.scheduleConfig ?? null,
       recipients: perRecipientPairs,
     })
   );
@@ -1247,6 +1250,17 @@ export async function startCampaign(req: Request, id: string, scheduleConfig?: C
   await prisma.$transaction(async (tx) => {
     const now = new Date();
     const initialAt = scheduleConfig?.initialSendAt ? new Date(scheduleConfig.initialSendAt) : now;
+    const existingForSnapshot = scheduleConfig
+      ? await tx.campaign.findUnique({
+          where: { id },
+          select: { approvedSequenceSnapshot: true },
+        })
+      : null;
+    const updatedSnapshot =
+      scheduleConfig && existingForSnapshot?.approvedSequenceSnapshot
+        ? updateSnapshotScheduleConfig(existingForSnapshot.approvedSequenceSnapshot, scheduleConfig)
+        : null;
+
     await transition(
       tx,
       id,
@@ -1256,6 +1270,9 @@ export async function startCampaign(req: Request, id: string, scheduleConfig?: C
         startedAt: now,
         pausedReason: null,
         ...(scheduleConfig ? { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue } : {}),
+        ...(updatedSnapshot
+          ? { approvedSequenceSnapshot: updatedSnapshot as unknown as Prisma.InputJsonValue }
+          : {}),
       },
       "Only approved campaigns can be started."
     );
@@ -1283,7 +1300,9 @@ export async function startCampaign(req: Request, id: string, scheduleConfig?: C
         action: "campaign.start",
         entityType: "Campaign",
         entityId: id,
-        metadata: scheduleConfig ? { scheduledFor: initialAt.toISOString(), timezone: scheduleConfig.timezone } : {},
+        metadata: scheduleConfig
+          ? { scheduledFor: initialAt.toISOString(), timezone: scheduleConfig.timezone, scheduleConfig }
+          : {},
       },
       tx
     );
@@ -1298,9 +1317,22 @@ export async function rescheduleRemainingCampaign(req: Request, id: string, sche
 
   return prisma.$transaction(
     async (tx) => {
+      const existingForSnapshot = await tx.campaign.findUnique({
+        where: { id },
+        select: { approvedSequenceSnapshot: true },
+      });
+      const updatedSnapshot = existingForSnapshot?.approvedSequenceSnapshot
+        ? updateSnapshotScheduleConfig(existingForSnapshot.approvedSequenceSnapshot, scheduleConfig)
+        : null;
+
       await tx.campaign.update({
         where: { id },
-        data: { scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue },
+        data: {
+          scheduleConfig: scheduleConfig as unknown as Prisma.InputJsonValue,
+          ...(updatedSnapshot
+            ? { approvedSequenceSnapshot: updatedSnapshot as unknown as Prisma.InputJsonValue }
+            : {}),
+        },
       });
 
       for (const step of scheduleConfig.steps) {
@@ -1433,6 +1465,7 @@ export async function rescheduleRemainingCampaign(req: Request, id: string, sche
           entityId: id,
           metadata: {
             timezone: scheduleConfig.timezone,
+            scheduleConfig,
             updatedInitial,
             updatedFollowUps,
             cancelledPastEndDate,
@@ -1610,8 +1643,55 @@ export async function reassignCampaign(
 export async function cancelCampaign(req: Request, id: string) {
   await prisma.$transaction(async (tx) => {
     await transition(tx, id, ["DRAFT", "PENDING_APPROVAL", "APPROVED", "SENDING", "PAUSED"], { status: "CANCELLED", cancelledAt: new Date() }, "This campaign has already finished.");
-    // A message already handed to SMTP (CLAIMED) is left to finish and be recorded honestly
-    const cancelled = await tx.send.updateMany({ where: { campaignId: id, status: "PENDING" }, data: { status: "CANCELLED" } });
+
+    // Acquire per-(campaignId, email) recipient locks in deterministic sorted order so
+    // cancellation serializes cleanly with onStepSent and dispatch-start.
+    const [pendingSends, activeStates] = await Promise.all([
+      tx.send.findMany({
+        where: {
+          campaignId: id,
+          OR: [{ status: "PENDING" }, { status: "CLAIMED", dispatchStartedAt: null }],
+        },
+        select: { email: true },
+      }),
+      tx.campaignRecipientState.findMany({
+        where: {
+          campaignId: id,
+          state: { in: ["PENDING_INITIAL", "INITIAL_SENT", "FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+        },
+        select: { email: true },
+      }),
+    ]);
+    const sortedEmails = Array.from(
+      new Set([
+        ...pendingSends.map((s) => s.email.toLowerCase()),
+        ...activeStates.map((s) => s.email.toLowerCase()),
+      ])
+    ).sort();
+    for (const email of sortedEmails) {
+      await acquireRecipientLock(tx, id, email);
+    }
+
+    // Preserve in-flight sends (`CLAIMED` with `dispatchStartedAt IS NOT NULL`) to finish and record honestly.
+    const cancelled = await tx.send.updateMany({
+      where: {
+        campaignId: id,
+        OR: [{ status: "PENDING" }, { status: "CLAIMED", dispatchStartedAt: null }],
+      },
+      data: { status: "CANCELLED", skipReason: "Campaign cancelled" },
+    });
+    await tx.campaignRecipientState.updateMany({
+      where: {
+        campaignId: id,
+        state: { in: ["PENDING_INITIAL", "INITIAL_SENT", "FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+      },
+      data: {
+        state: "CANCELLED",
+        cancelledReason: "Campaign cancelled",
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
+    });
     await audit(req, { action: "campaign.cancel", entityType: "Campaign", entityId: id, metadata: { unsent: cancelled.count } }, tx);
   });
 }
@@ -1627,7 +1707,7 @@ export async function retryFailed(req: Request, id: string) {
     await requireCampaignMailbox(id);
   }
   return prisma.$transaction(async (tx) => {
-    const requeued = await tx.send.updateMany({ where: { campaignId: id, status: "FAILED" }, data: { status: "PENDING", lastError: null } });
+    const requeued = await tx.send.updateMany({ where: { campaignId: id, status: "FAILED" }, data: { status: "PENDING", dispatchStartedAt: null, lastError: null } });
     if (requeued.count === 0) throw AppError.badRequest("NOTHING_TO_RETRY", "There are no failed messages to retry.");
     if (campaign.status === "COMPLETED") {
       await transition(tx, id, ["COMPLETED"], { status: "SENDING", completedAt: null }, "The campaign changed; refresh and try again.");
@@ -1644,7 +1724,7 @@ export async function resolveUnknown(req: Request, campaignId: string, sendId: s
     if (!send) throw AppError.notFound("SEND_NOT_FOUND", "That message no longer exists.");
     const updated = await tx.send.updateMany({
       where: { id: sendId, status: "UNKNOWN" },
-      data: outcome === "sent" ? { status: "SENT", sentAt: send.claimedAt ?? new Date() } : { status: "PENDING" },
+      data: outcome === "sent" ? { status: "SENT", sentAt: send.claimedAt ?? new Date() } : { status: "PENDING", dispatchStartedAt: null },
     });
     if (updated.count !== 1) throw AppError.conflict("INVALID_STATUS", "This message has already been resolved.");
     if (outcome === "retry") {

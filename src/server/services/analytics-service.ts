@@ -2,6 +2,7 @@ import prisma from "../db.js";
 import type { Prisma } from "@prisma/client";
 import { AppError } from "../middleware/error-handler.js";
 import { visibleTemplatesWhere } from "../lib/resource-visibility.js";
+import { isMeetingBooked } from "./conversation-service.js";
 import type {
   CampaignAnalyticsSummaryDto,
   TemplatePerformanceItemDto,
@@ -68,6 +69,7 @@ export async function getCampaignAnalytics(campaignId: string): Promise<Campaign
         status: true,
         sentiment: true,
         meetingAt: true,
+        meetingStatus: true,
         lastMessageAt: true,
       },
     }),
@@ -402,7 +404,7 @@ export async function getCampaignAnalytics(campaignId: string): Promise<Campaign
     let isNegative = false;
 
     if (conv) {
-      if (conv.status === "MEETING_SCHEDULED" || Boolean(conv.meetingAt)) {
+      if (isMeetingBooked(conv)) {
         isMeeting = true;
       } else if (
         conv.status === "INTERESTED" ||
