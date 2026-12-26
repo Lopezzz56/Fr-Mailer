@@ -7,7 +7,9 @@ import suppressionsRouter from "../routes/suppressions.js";
 import { unsubscribeToken } from "./unsubscribe.js";
 import { setTransport } from "./mailer.js";
 import { encryptMailboxPassword } from "./personal-mailbox.js";
-import { sendOneDetailed, recoverInterruptedSends } from "./send-worker.js";
+import { sendOneDetailed, recoverInterruptedSends, STALE_PRE_DISPATCH_MS, STALE_DISPATCH_STARTED_MS } from "./send-worker.js";
+import { upsertComplianceSuppression } from "../lib/suppression.js";
+import { acquireSuppressionLock } from "../lib/recipient-lock.js";
 import { env } from "../config.js";
 import * as inboxMonitor from "./inbox-monitor.js";
 import { screenCampaignRecipients, applyScreeningDecisions } from "./recipient-screening.js";
@@ -674,5 +676,198 @@ describe("PR #6 Follow-up — Production-Path Dispatch, Screening & In-Flight Co
 
     expect((await prisma.campaign.findUniqueOrThrow({ where: { id: campaign.id } })).status).toBe("CANCELLED");
     expect(await prisma.send.count({ where: { campaignId: campaign.id, status: "PENDING" } })).toBe(0);
+  });
+
+  it("P0: public unsubscribe upgrades MANUAL -> UNSUBSCRIBE (preserving history), never downgrades HARD_BOUNCE/SPAM_COMPLAINT, and protects upgraded row from unconfirmed delete", async () => {
+    const { user, campaign, contact, t0 } = await seedProductionFixture();
+
+    await prisma.suppressionEntry.create({
+      data: {
+        email: contact.email,
+        reason: "MANUAL",
+        source: "manual:admin",
+        metadata: { note: "Temporary hold" },
+      },
+    });
+    const s0 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Init",
+        html: "<p>Init</p>",
+        text: "Init",
+        messageId: `<dc-upg-s0-${Date.now()}@focusrealm.test>`,
+        status: "SENT",
+        stepIndex: 0,
+        sentAt: new Date("2026-12-21T10:00:00.000Z"),
+        templateId: t0.id,
+      },
+    });
+
+    // Public unsubscribe upgrades MANUAL -> UNSUBSCRIBE
+    const unsubRes = await postUnsubscribe(publicApp, unsubscribeToken(s0.id));
+    expect(unsubRes.status).toBe(200);
+    const upgraded = await prisma.suppressionEntry.findUniqueOrThrow({ where: { email: contact.email } });
+    expect(upgraded.reason).toBe("UNSUBSCRIBE");
+    expect((upgraded.metadata as any).previousSuppression?.reason).toBe("MANUAL");
+    expect((upgraded.metadata as any).note).toBe("Temporary hold");
+
+    // Founder delete without ?confirmReenable=true MUST return 409
+    const api = express();
+    api.use((req, _res, next) => {
+      (req as any).user = { id: user.id, email: user.email, name: user.name, role: "FOUNDER", status: "ACTIVE" };
+      next();
+    });
+    api.use("/api/suppressions", suppressionsRouter);
+    api.use(errorHandler);
+    const server = api.listen(0);
+    const { port } = server.address() as AddressInfo;
+    try {
+      const blocked = await fetch(`http://127.0.0.1:${port}/api/suppressions/${upgraded.id}`, { method: "DELETE" });
+      expect(blocked.status).toBe(409);
+    } finally {
+      server.close();
+    }
+
+    // HARD_BOUNCE / SPAM_COMPLAINT MUST NOT be downgraded to UNSUBSCRIBE
+    await prisma.$transaction(async (tx) => {
+      await acquireSuppressionLock(tx, contact.email);
+      await upsertComplianceSuppression(tx, {
+        email: contact.email,
+        reason: "HARD_BOUNCE",
+        source: "bounce-report",
+        campaignId: campaign.id,
+      });
+      await upsertComplianceSuppression(tx, {
+        email: contact.email,
+        reason: "UNSUBSCRIBE",
+        source: "reply-unsubscribe",
+        campaignId: campaign.id,
+      });
+    });
+    expect((await prisma.suppressionEntry.findUniqueOrThrow({ where: { email: contact.email } })).reason).toBe("HARD_BOUNCE");
+
+    const spamEmail = `spam-${Date.now()}@hotel-dc.com`;
+    await prisma.suppressionEntry.create({
+      data: { email: spamEmail, reason: "SPAM_COMPLAINT", source: "complaint" },
+    });
+    await prisma.$transaction(async (tx) => {
+      await acquireSuppressionLock(tx, spamEmail);
+      await upsertComplianceSuppression(tx, { email: spamEmail, reason: "UNSUBSCRIBE", source: "reply-unsubscribe" });
+    });
+    expect((await prisma.suppressionEntry.findUniqueOrThrow({ where: { email: spamEmail } })).reason).toBe("SPAM_COMPLAINT");
+  });
+
+  it("P0: boot recovery (olderThanMs=0 and explicit stale cutoffs) does NOT mark an active in-flight SMTP send UNKNOWN", async () => {
+    const { mailbox, contact, campaign, t0 } = await seedProductionFixture();
+    const s0 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Init",
+        html: "<p>Init</p>",
+        text: "Init",
+        messageId: `<dc-boot-s0-${Date.now()}@focusrealm.test>`,
+        status: "PENDING",
+        stepIndex: 0,
+        approvedAt: new Date(Date.now() - 60_000),
+        scheduledFor: new Date(Date.now() - 60_000),
+        templateId: t0.id,
+        mailboxId: mailbox.id,
+        sentByUserId: campaign.createdById,
+      },
+    });
+
+    const smtpEntered = createDeferred();
+    const allowSmtpFinish = createDeferred();
+    setTransport({
+      async send() {
+        smtpEntered.resolve();
+        await allowSmtpFinish.promise;
+        return { accepted: [contact.email], rejected: [], response: "250 OK" };
+      },
+      async verify() {},
+    } as any);
+
+    const dispatchPromise = sendOneDetailed({
+      id: campaign.id,
+      fromName: campaign.fromName,
+      fromEmail: campaign.fromEmail,
+      replyTo: null,
+      mailboxId: mailbox.id,
+      createdById: campaign.createdById,
+    });
+
+    await smtpEntered.promise;
+
+    // Simulate another worker instance booting while SMTP is actively in flight!
+    expect(await recoverInterruptedSends(0)).toBe(0);
+    expect(await recoverInterruptedSends(STALE_PRE_DISPATCH_MS, STALE_DISPATCH_STARTED_MS)).toBe(0);
+    expect((await prisma.send.findUniqueOrThrow({ where: { id: s0.id } })).status).toBe("CLAIMED");
+
+    allowSmtpFinish.resolve();
+    expect(await dispatchPromise).toBe("sent");
+    expect((await prisma.send.findUniqueOrThrow({ where: { id: s0.id } })).status).toBe("SENT");
+  });
+
+  it("P1/P2: advisory lock releases on rollback, and SMTP not_sent clears dispatchStartedAt", async () => {
+    const { mailbox, contact, campaign, t0 } = await seedProductionFixture();
+
+    // Rollback must release advisory lock so the next transaction acquires it immediately
+    await expect(
+      prisma.$transaction(async (tx) => {
+        await acquireSuppressionLock(tx, contact.email);
+        throw new Error("intentional rollback");
+      })
+    ).rejects.toThrow("intentional rollback");
+
+    const acquiredAfterRollback = await prisma.$transaction(async (tx) => {
+      await acquireSuppressionLock(tx, contact.email);
+      return true;
+    });
+    expect(acquiredAfterRollback).toBe(true);
+
+    // SMTP not_sent (connection refused) requeues to PENDING with dispatchStartedAt cleared
+    const s0 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "ConnErr",
+        html: "<p>ConnErr</p>",
+        text: "ConnErr",
+        messageId: `<dc-ns-${Date.now()}@focusrealm.test>`,
+        status: "PENDING",
+        stepIndex: 0,
+        approvedAt: new Date(Date.now() - 60_000),
+        scheduledFor: new Date(Date.now() - 60_000),
+        templateId: t0.id,
+        mailboxId: mailbox.id,
+        sentByUserId: campaign.createdById,
+      },
+    });
+    setTransport({
+      async send() {
+        const err: any = new Error("connect ECONNREFUSED 127.0.0.1:587");
+        err.code = "ECONNREFUSED";
+        throw err;
+      },
+      async verify() {},
+    } as any);
+
+    const outcome = await sendOneDetailed({
+      id: campaign.id,
+      fromName: campaign.fromName,
+      fromEmail: campaign.fromEmail,
+      replyTo: null,
+      mailboxId: mailbox.id,
+      createdById: campaign.createdById,
+    });
+    expect(outcome).toBe("failed");
+    const requeued = await prisma.send.findUniqueOrThrow({ where: { id: s0.id } });
+    expect(requeued.status).toBe("PENDING");
+    expect(requeued.dispatchStartedAt).toBeNull();
   });
 });

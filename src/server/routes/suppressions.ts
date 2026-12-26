@@ -6,6 +6,7 @@ import { asyncHandler, AppError } from "../middleware/error-handler.js";
 import { requirePermission } from "../middleware/session.js";
 import { audit } from "../lib/audit.js";
 import { acquireSuppressionLock } from "../lib/recipient-lock.js";
+import { isComplianceSuppressionReason } from "../lib/suppression.js";
 import { ok, okPage, searchParam, skipTake } from "../lib/http.js";
 import { toSuppressionDto } from "../lib/serialize.js";
 import { IdSchema, PaginationQuerySchema, SuppressionInputSchema, SuppressionReasonSchema } from "../../shared/types.js";
@@ -62,9 +63,7 @@ router.post(
 // Founders only: re-enables email to an address.
 // Serializes under the global email suppression lock so a concurrent opt-out or hard bounce
 // cannot be silently defeated. High-trust compliance suppressions (UNSUBSCRIBE, SPAM_COMPLAINT,
-// HARD_BOUNCE) require explicit `?confirmReenable=true`.
-const COMPLIANCE_SUPPRESSION_REASONS = new Set(["UNSUBSCRIBE", "SPAM_COMPLAINT", "HARD_BOUNCE"]);
-
+// HARD_BOUNCE) require explicit `?confirmReenable=true` irrespective of original source.
 router.delete(
   "/:id",
   requirePermission("suppressions.remove"),
@@ -82,7 +81,7 @@ router.delete(
       const fresh = await tx.suppressionEntry.findUnique({ where: { id } });
       if (!fresh) throw AppError.notFound("Suppression entry not found.");
 
-      if (COMPLIANCE_SUPPRESSION_REASONS.has(fresh.reason) && !confirmReenable) {
+      if (isComplianceSuppressionReason(fresh.reason) && !confirmReenable) {
         throw AppError.conflict(
           "COMPLIANCE_SUPPRESSION_PROTECTED",
           `Cannot remove ${fresh.reason} suppression without explicit confirmation (?confirmReenable=true).`

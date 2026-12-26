@@ -43,7 +43,7 @@ describe("Inbox Bounce Handling & Idempotency", () => {
       const tx = {
         sendEvent: { create: vi.fn().mockResolvedValue({}) },
         send: { update: updateSpy },
-        suppressionEntry: { upsert: upsertSuppressionSpy },
+        suppressionEntry: { findUnique: vi.fn().mockResolvedValue(null), upsert: upsertSuppressionSpy },
       };
       return cb(tx);
     });
@@ -125,7 +125,7 @@ describe("Inbox Bounce Handling & Idempotency", () => {
       const tx = {
         sendEvent: { create: vi.fn().mockResolvedValue({}) },
         send: { update: updateSpy },
-        suppressionEntry: { upsert: upsertSuppressionSpy },
+        suppressionEntry: { findUnique: vi.fn().mockResolvedValue(null), upsert: upsertSuppressionSpy },
       };
       return cb(tx);
     });
@@ -176,7 +176,7 @@ describe("Inbox Bounce Handling & Idempotency", () => {
       const tx = {
         sendEvent: { create: vi.fn().mockResolvedValue({}) },
         send: { update: updateSpy },
-        suppressionEntry: { upsert: upsertSuppressionSpy },
+        suppressionEntry: { findUnique: vi.fn().mockResolvedValue(null), upsert: upsertSuppressionSpy },
       };
       return cb(tx);
     });
@@ -227,7 +227,7 @@ describe("Inbox Bounce Handling & Idempotency", () => {
       const tx = {
         sendEvent: { create: createEventSpy },
         send: { update: updateSendSpy },
-        suppressionEntry: { upsert: upsertSuppressionSpy },
+        suppressionEntry: { findUnique: vi.fn().mockResolvedValue(null), upsert: upsertSuppressionSpy },
       };
       return cb(tx);
     });

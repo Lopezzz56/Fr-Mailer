@@ -22,6 +22,7 @@ import { onStepSent } from "./sequence-service.js";
 import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
 import { isMeetingBooked } from "./conversation-service.js";
 import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
+import { upsertComplianceSuppression } from "../lib/suppression.js";
 import {
   CampaignScheduleConfigSchema,
   isAfterEndDate,
@@ -366,22 +367,26 @@ export async function getMailboxBudgets(dailyLimit = env.DAILY_SEND_LIMIT): Prom
  * Self-hosted (single process) calls this at boot with olderThanMs = 0. Serverless passes a
  * threshold longer than any function can run, so another instance's in-flight send is untouched.
  */
+export const STALE_PRE_DISPATCH_MS = 15 * 60_000;
+export const STALE_DISPATCH_STARTED_MS = 15 * 60_000;
+
 /**
  * Recovers interrupted CLAIMED sends left behind by a crashed/timed-out worker.
  *
- * Policy (PR #6):
- * - When `olderThanMs === 0` (explicit boot recovery): marks all CLAIMED sends UNKNOWN so
- *   nothing is ever resent automatically (conservative handling for legacy rows with NULL
- *   `dispatchStartedAt` that may already be inside SMTP during a rollout).
- * - When `olderThanMs > 0` (periodic/tick recovery):
- *     1. Pre-dispatch CLAIMED rows (`dispatchStartedAt IS NULL`) use `claimedAt < now - olderThanMs`.
- *     2. Dispatch-started CLAIMED rows (`dispatchStartedAt IS NOT NULL`) use a separate
- *        `dispatchStartedAt < now - dispatchStaleMs` cutoff so a recently dispatch-started
- *        email is NEVER marked UNKNOWN merely because its original `claimedAt` is old.
+ * Defensible multi-instance recovery protocol (PR #6):
+ * - Dispatch-started rows (`dispatchStartedAt IS NOT NULL`) are ALWAYS protected by
+ *   `dispatchStartedAt < now - dispatchStaleMs` — even when `olderThanMs === 0`.
+ *   A restarting Worker B can therefore NEVER mark Worker A's active SMTP handoff UNKNOWN.
+ * - Pre-dispatch claims (`dispatchStartedAt IS NULL`):
+ *     * When `olderThanMs > 0`: only recover claims with `claimedAt < now - olderThanMs`.
+ *     * When `olderThanMs === 0`: recover all pre-dispatch claims (used only during an
+ *       explicit stop-the-line single-instance drain / legacy migration cleanup).
+ * - Boot recovery (`src/server/index.ts`) MUST pass explicit stale cutoffs
+ *   `(STALE_PRE_DISPATCH_MS, STALE_DISPATCH_STARTED_MS)`.
  */
 export async function recoverInterruptedSends(
   olderThanMs = 0,
-  dispatchStaleMs = olderThanMs
+  dispatchStaleMs = STALE_DISPATCH_STARTED_MS
 ): Promise<number> {
   const data = {
     status: "UNKNOWN" as const,
@@ -389,24 +394,21 @@ export async function recoverInterruptedSends(
       "Sending was interrupted while this message was being handed to the mailbox. It may or may not have been delivered.",
   };
 
-  if (!olderThanMs) {
-    const { count } = await prisma.send.updateMany({
-      where: { status: "CLAIMED" },
-      data,
-    });
-    return count;
-  }
-
-  const preDispatchCutoff = new Date(Date.now() - olderThanMs);
   const inFlightCutoff = new Date(Date.now() - dispatchStaleMs);
+  const preDispatchWhere: Prisma.SendWhereInput = olderThanMs
+    ? {
+        status: "CLAIMED",
+        dispatchStartedAt: null,
+        claimedAt: { lt: new Date(Date.now() - olderThanMs) },
+      }
+    : {
+        status: "CLAIMED",
+        dispatchStartedAt: null,
+      };
 
   const [preDispatch, inFlight] = await Promise.all([
     prisma.send.updateMany({
-      where: {
-        status: "CLAIMED",
-        dispatchStartedAt: null,
-        claimedAt: { lt: preDispatchCutoff },
-      },
+      where: preDispatchWhere,
       data,
     }),
     prisma.send.updateMany({
@@ -1207,10 +1209,12 @@ export async function sendOneDetailed(campaign: {
         if (outcome.badAddress) {
           await prisma.$transaction(async (tx) => {
             await acquireEmailAndRecipientLocks(tx, campaign.id, send.email);
-            await tx.suppressionEntry.upsert({
-              where: { email: send.email },
-              update: {},
-              create: { email: send.email, reason: "HARD_BOUNCE", source: "smtp-rejection", campaignId: campaign.id, metadata: { message: outcome.message } },
+            await upsertComplianceSuppression(tx, {
+              email: send.email,
+              reason: "HARD_BOUNCE",
+              source: "smtp-rejection",
+              campaignId: campaign.id,
+              metadata: { message: outcome.message },
             });
             await tx.sendEvent.create({ data: { sendId: send.id, type: "HARD_BOUNCE", occurredAt: new Date(), detail: { diagnostic: outcome.message, via: "smtp" } } });
           });

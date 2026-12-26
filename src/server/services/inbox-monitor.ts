@@ -15,6 +15,7 @@ import {
 import { classifyIncoming, classifyReplySentiment, type IncomingMessage } from "./inbox-classifier.js";
 import { stopSequenceForRecipient } from "./sequence-service.js";
 import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
+import { upsertComplianceSuppression } from "../lib/suppression.js";
 import { recordInboundReplyToConversation } from "./conversation-service.js";
 
 const STATE_KEY = "imap.state";
@@ -245,21 +246,12 @@ async function applyClassification(message: IncomingMessage, domain: string, mai
               lastError: result.diagnostic ? result.diagnostic.slice(0, 500) : "Hard bounce reported by mail system",
             },
           });
-          await tx.suppressionEntry.upsert({
-            where: { email: send.email },
-            update: {
-              reason: "HARD_BOUNCE",
-              source: "bounce-report",
-              campaignId: send.campaignId,
-              metadata: { diagnostic: result.diagnostic },
-            },
-            create: {
-              email: send.email,
-              reason: "HARD_BOUNCE",
-              source: "bounce-report",
-              campaignId: send.campaignId,
-              metadata: { diagnostic: result.diagnostic },
-            },
+          await upsertComplianceSuppression(tx, {
+            email: send.email,
+            reason: "HARD_BOUNCE",
+            source: "bounce-report",
+            campaignId: send.campaignId,
+            metadata: { diagnostic: result.diagnostic },
           });
           await stopSequenceForRecipient(send.campaignId, send.email, `Hard bounce: ${result.diagnostic}`, "BOUNCED", tx);
         }
@@ -341,16 +333,12 @@ async function applyClassification(message: IncomingMessage, domain: string, mai
           });
 
           if (sentiment.sentiment === "UNSUBSCRIBE") {
-            await tx.suppressionEntry.upsert({
-              where: { email: send.email },
-              update: {},
-              create: {
-                email: send.email,
-                reason: "UNSUBSCRIBE",
-                source: "reply-unsubscribe",
-                campaignId: send.campaignId,
-                metadata: { snippet: result.snippet },
-              },
+            await upsertComplianceSuppression(tx, {
+              email: send.email,
+              reason: "UNSUBSCRIBE",
+              source: "reply-unsubscribe",
+              campaignId: send.campaignId,
+              metadata: { snippet: result.snippet },
             });
             await stopSequenceForRecipient(
               send.campaignId,

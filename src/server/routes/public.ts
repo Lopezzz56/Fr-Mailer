@@ -9,6 +9,7 @@ import { escapeHtml } from "../../shared/merge.js";
 import { verifyUnsubscribeToken } from "../services/unsubscribe.js";
 import { stopSequenceForRecipient } from "../services/sequence-service.js";
 import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
+import { upsertComplianceSuppression } from "../lib/suppression.js";
 import { brandMarkSvg } from "../lib/brand.js";
 
 export const publicRouter = Router();
@@ -103,15 +104,12 @@ publicRouter.post(
             detail: { via: oneClick ? "one-click" : "page" },
           },
         });
-        await tx.suppressionEntry.upsert({
-          where: { email: fresh.email },
-          update: {},
-          create: {
-            email: fresh.email,
-            reason: "UNSUBSCRIBE",
-            source: oneClick ? "one-click" : "unsubscribe-page",
-            campaignId: fresh.campaignId,
-          },
+        await upsertComplianceSuppression(tx, {
+          email: fresh.email,
+          reason: "UNSUBSCRIBE",
+          source: oneClick ? "one-click" : "unsubscribe-page",
+          campaignId: fresh.campaignId,
+          metadata: { via: oneClick ? "one-click" : "page" },
         });
         await tx.auditLog.create({
           data: {

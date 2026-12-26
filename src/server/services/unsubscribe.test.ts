@@ -54,6 +54,7 @@ describe("Unsubscribe footer & opt-out flow", () => {
     const txSpy = vi.spyOn(prisma, "$transaction").mockResolvedValue([] as any);
     vi.spyOn(prisma.send, "update").mockResolvedValue({} as any);
     vi.spyOn(prisma.sendEvent, "create").mockResolvedValue({} as any);
+    vi.spyOn(prisma.suppressionEntry, "findUnique").mockResolvedValue(null);
     vi.spyOn(prisma.suppressionEntry, "upsert").mockResolvedValue({} as any);
     vi.spyOn(prisma.auditLog, "create").mockResolvedValue({} as any);
 
@@ -93,6 +94,7 @@ describe("Unsubscribe footer & opt-out flow", () => {
     vi.spyOn(prisma.send, "updateMany").mockResolvedValue({ count: 0 } as any);
     vi.spyOn(prisma.campaignRecipientState, "upsert").mockResolvedValue({} as any);
     vi.spyOn(prisma.sendEvent, "create").mockResolvedValue({} as any);
+    vi.spyOn(prisma.suppressionEntry, "findUnique").mockResolvedValue(null);
     vi.spyOn(prisma.suppressionEntry, "upsert").mockResolvedValue({} as any);
     vi.spyOn(prisma.auditLog, "create").mockResolvedValue({} as any);
 

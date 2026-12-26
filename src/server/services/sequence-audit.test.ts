@@ -39,13 +39,27 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
 
   describe("1. Scheduled Jobs Persistence, Crash Recovery & Concurrency Safety", () => {
     it("recovers interrupted sends as UNKNOWN so they are never silently resent", async () => {
-      const updateManySpy = vi.spyOn(prisma.send, "updateMany").mockResolvedValue({ count: 2 } as any);
+      const updateManySpy = vi
+        .spyOn(prisma.send, "updateMany")
+        .mockResolvedValueOnce({ count: 2 } as any)
+        .mockResolvedValueOnce({ count: 0 } as any);
 
       const recoveredCount = await recoverInterruptedSends(0);
       expect(recoveredCount).toBe(2);
       expect(updateManySpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { status: "CLAIMED" },
+          where: { status: "CLAIMED", dispatchStartedAt: null },
+          data: expect.objectContaining({
+            status: "UNKNOWN",
+          }),
+        })
+      );
+      expect(updateManySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            status: "CLAIMED",
+            dispatchStartedAt: expect.objectContaining({ not: null }),
+          }),
           data: expect.objectContaining({
             status: "UNKNOWN",
           }),

@@ -39,7 +39,7 @@ export interface SenderCycleResult {
 
 export async function runSenderCycle(budgetMs = EXECUTION_BUDGET_MS): Promise<SenderCycleResult> {
   const startedAt = Date.now();
-  await recoverInterruptedSends(STALE_CLAIM_MS);
+  await recoverInterruptedSends(STALE_CLAIM_MS, STALE_CLAIM_MS);
 
   const owner = await acquireLease("sender", LEASE_MS);
   if (!owner) {
