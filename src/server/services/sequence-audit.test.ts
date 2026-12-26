@@ -26,6 +26,7 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(prisma.conversation, "findUnique").mockResolvedValue(null);
+    vi.spyOn(prisma.campaign, "findUnique").mockResolvedValue({ status: "SENDING" } as any);
     vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     );
@@ -470,6 +471,8 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
     });
 
     it("stopAllPendingFollowUps halts all pending sends and marks recipients CANCELLED", async () => {
+      vi.spyOn(prisma.send, "findMany").mockResolvedValue([{ email: "a@hotel.com" }] as any);
+      vi.spyOn(prisma.campaignRecipientState, "findMany").mockResolvedValue([{ email: "a@hotel.com" }] as any);
       vi.spyOn(prisma.send, "updateMany").mockResolvedValue({ count: 42 } as any);
       vi.spyOn(prisma.campaignRecipientState, "updateMany").mockResolvedValue({ count: 42 } as any);
 
@@ -479,8 +482,11 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
         expect.objectContaining({
           where: {
             campaignId: "camp-stop-all",
-            status: { in: ["PENDING", "CLAIMED"] },
             stepIndex: { gt: 0 },
+            OR: [
+              { status: "PENDING" },
+              { status: "CLAIMED", dispatchStartedAt: null },
+            ],
           },
           data: {
             status: "CANCELLED",

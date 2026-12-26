@@ -334,6 +334,30 @@ export async function onStepSent(
   const commitFollowUp = async (tx: Tx | typeof prisma) => {
     await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
 
+    // P1: Re-check campaign status under lock so a concurrent campaign cancellation
+    // cannot be followed by a newly created PENDING follow-up.
+    const freshCampaign = await tx.campaign?.findUnique?.({
+      where: { id: send.campaignId },
+      select: { status: true },
+    });
+    if (freshCampaign?.status === "CANCELLED") {
+      await tx.campaignRecipientState.updateMany({
+        where: {
+          campaignId: send.campaignId,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          cancelledReason: "Campaign cancelled",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await markScheduled(tx);
+      return;
+    }
+
     // Re-check global suppression under the lock so a concurrent unsubscribe/suppression
     // cannot be followed by a newly created sendable follow-up.
     const freshSuppression = await tx.suppressionEntry?.findUnique?.({
@@ -817,32 +841,78 @@ export async function stopAllPendingFollowUps(
   reason = "All follow-ups stopped by user",
   db: Tx | typeof prisma = prisma
 ): Promise<number> {
-  const { count } = await db.send.updateMany({
-    where: {
-      campaignId,
-      status: { in: ["PENDING", "CLAIMED"] },
-      stepIndex: { gt: 0 },
-    },
-    data: {
-      status: "CANCELLED",
-      skipReason: reason,
-    },
-  });
+  const executeStopAll = async (tx: Tx | typeof prisma): Promise<number> => {
+    // Acquire per-(campaignId, email) locks in deterministic sorted order for all affected
+    // recipients so stop-all serializes cleanly with onStepSent and dispatch-start.
+    const [pendingSends, activeStates] = await Promise.all([
+      tx.send.findMany({
+        where: {
+          campaignId,
+          stepIndex: { gt: 0 },
+          OR: [
+            { status: "PENDING" },
+            { status: "CLAIMED", dispatchStartedAt: null },
+          ],
+        },
+        select: { email: true },
+      }),
+      tx.campaignRecipientState.findMany({
+        where: {
+          campaignId,
+          state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+        },
+        select: { email: true },
+      }),
+    ]);
 
-  await db.campaignRecipientState.updateMany({
-    where: {
-      campaignId,
-      state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
-    },
-    data: {
-      state: "CANCELLED",
-      cancelledReason: reason,
-      nextActionAt: null,
-      nextStepIndex: null,
-    },
-  });
+    const sortedEmails = Array.from(
+      new Set([
+        ...pendingSends.map((s) => s.email.toLowerCase()),
+        ...activeStates.map((s) => s.email.toLowerCase()),
+      ])
+    ).sort();
+    for (const email of sortedEmails) {
+      await acquireEmailAndRecipientLocks(tx, campaignId, email);
+    }
 
-  return count;
+    // Cancel only PENDING and pre-dispatch CLAIMED rows (`dispatchStartedAt IS NULL`).
+    // In-flight sends (`dispatchStartedAt IS NOT NULL`) are preserved so SMTP outcomes
+    // record SENT + sentAt honestly, while terminal recipient state below stops future steps.
+    const { count } = await tx.send.updateMany({
+      where: {
+        campaignId,
+        stepIndex: { gt: 0 },
+        OR: [
+          { status: "PENDING" },
+          { status: "CLAIMED", dispatchStartedAt: null },
+        ],
+      },
+      data: {
+        status: "CANCELLED",
+        skipReason: reason,
+      },
+    });
+
+    await tx.campaignRecipientState.updateMany({
+      where: {
+        campaignId,
+        state: { in: ["FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+      },
+      data: {
+        state: "CANCELLED",
+        cancelledReason: reason,
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
+    });
+
+    return count;
+  };
+
+  if (db === prisma && typeof prisma.$transaction === "function") {
+    return prisma.$transaction((tx) => executeStopAll(tx));
+  }
+  return executeStopAll(db);
 }
 
 /**

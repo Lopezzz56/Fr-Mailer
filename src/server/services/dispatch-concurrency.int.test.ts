@@ -7,11 +7,12 @@ import suppressionsRouter from "../routes/suppressions.js";
 import { unsubscribeToken } from "./unsubscribe.js";
 import { setTransport } from "./mailer.js";
 import { encryptMailboxPassword } from "./personal-mailbox.js";
-import { sendOneDetailed } from "./send-worker.js";
+import { sendOneDetailed, recoverInterruptedSends } from "./send-worker.js";
 import { env } from "../config.js";
 import * as inboxMonitor from "./inbox-monitor.js";
 import { screenCampaignRecipients, applyScreeningDecisions } from "./recipient-screening.js";
-import { stopSequenceForRecipient, onStepSent } from "./sequence-service.js";
+import { stopSequenceForRecipient, stopAllPendingFollowUps, onStepSent } from "./sequence-service.js";
+import { cancelCampaign, resolveUnknown } from "./campaign-service.js";
 import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import type { Request } from "express";
@@ -437,5 +438,241 @@ describe("PR #6 Follow-up — Production-Path Dispatch, Screening & In-Flight Co
     } finally {
       server.close();
     }
+  });
+
+  it("P0: screenCampaignRecipients preserves concurrent ACKNOWLEDGE, OVERRIDE, and EXCLUDE decisions", async () => {
+    const { contact, campaign, t0, list, req } = await seedProductionFixture();
+    const otherCamp = await prisma.campaign.create({
+      data: {
+        name: `Pres Other ${Date.now()}`,
+        status: "COMPLETED",
+        outreachType: "CUSTOMER_OUTREACH",
+        templateId: t0.id,
+        contactListId: list.id,
+        fromName: "Other",
+      },
+    });
+    await prisma.send.create({
+      data: {
+        campaignId: otherCamp.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Prior",
+        html: "<p>Prior</p>",
+        text: "Prior",
+        messageId: `<dc-pres-p-${Date.now()}@focusrealm.test>`,
+        status: "SENT",
+        stepIndex: 0,
+        sentAt: new Date("2026-12-10T10:00:00.000Z"),
+        repliedAt: new Date("2026-12-11T10:00:00.000Z"),
+        templateId: t0.id,
+      },
+    });
+
+    await screenCampaignRecipients(campaign.id);
+
+    await Promise.all([
+      screenCampaignRecipients(campaign.id),
+      applyScreeningDecisions(req, campaign.id, { emails: [contact.email], decision: "ACKNOWLEDGE" }),
+    ]);
+    const afterAck = await prisma.campaignRecipientScreening.findUniqueOrThrow({
+      where: { campaignId_email: { campaignId: campaign.id, email: contact.email } },
+    });
+    expect(afterAck.decision).toBe("ACKNOWLEDGE");
+    expect(afterAck.stale).toBe(false);
+
+    await Promise.all([
+      screenCampaignRecipients(campaign.id),
+      applyScreeningDecisions(req, campaign.id, { emails: [contact.email], decision: "OVERRIDE", reason: "Approved by Founder" }),
+    ]);
+    const afterOvr = await prisma.campaignRecipientScreening.findUniqueOrThrow({
+      where: { campaignId_email: { campaignId: campaign.id, email: contact.email } },
+    });
+    expect(afterOvr.decision).toBe("OVERRIDE");
+
+    await Promise.all([
+      screenCampaignRecipients(campaign.id),
+      applyScreeningDecisions(req, campaign.id, { emails: [contact.email], decision: "EXCLUDE" }),
+    ]);
+    const afterExcl = await prisma.campaignRecipientScreening.findUniqueOrThrow({
+      where: { campaignId_email: { campaignId: campaign.id, email: contact.email } },
+    });
+    expect(afterExcl.decision).toBe("EXCLUDE");
+  });
+
+  it("P0: recoverInterruptedSends uses separate cutoffs for pre-dispatch vs dispatch-started CLAIMED rows and retry clears dispatchStartedAt", async () => {
+    const { contact, campaign, t0, req } = await seedProductionFixture();
+    const now = Date.now();
+    const oldTime = new Date(now - 20 * 60_000);
+    const recentTime = new Date(now - 10_000);
+
+    const activeInFlight = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Active",
+        html: "<p>Active</p>",
+        text: "Active",
+        messageId: `<dc-rec-1-${now}@focusrealm.test>`,
+        status: "CLAIMED",
+        claimedAt: oldTime,
+        dispatchStartedAt: recentTime,
+        stepIndex: 0,
+        templateId: t0.id,
+      },
+    });
+    const staleInFlight = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: `stale-${now}@hotel-dc.com`,
+        subject: "Stale",
+        html: "<p>Stale</p>",
+        text: "Stale",
+        messageId: `<dc-rec-2-${now}@focusrealm.test>`,
+        status: "CLAIMED",
+        claimedAt: oldTime,
+        dispatchStartedAt: oldTime,
+        stepIndex: 0,
+        templateId: t0.id,
+      },
+    });
+    const freshClaim = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: `fresh-${now}@hotel-dc.com`,
+        subject: "Fresh",
+        html: "<p>Fresh</p>",
+        text: "Fresh",
+        messageId: `<dc-rec-3-${now}@focusrealm.test>`,
+        status: "CLAIMED",
+        claimedAt: recentTime,
+        dispatchStartedAt: null,
+        stepIndex: 0,
+        templateId: t0.id,
+      },
+    });
+
+    const recovered = await recoverInterruptedSends(5 * 60_000, 5 * 60_000);
+    expect(recovered).toBe(1);
+    expect((await prisma.send.findUniqueOrThrow({ where: { id: activeInFlight.id } })).status).toBe("CLAIMED");
+    expect((await prisma.send.findUniqueOrThrow({ where: { id: staleInFlight.id } })).status).toBe("UNKNOWN");
+    expect((await prisma.send.findUniqueOrThrow({ where: { id: freshClaim.id } })).status).toBe("CLAIMED");
+
+    await resolveUnknown(req, campaign.id, staleInFlight.id, "retry");
+    const retried = await prisma.send.findUniqueOrThrow({ where: { id: staleInFlight.id } });
+    expect(retried.status).toBe("PENDING");
+    expect(retried.dispatchStartedAt).toBeNull();
+  });
+
+  it("P1: stopAllPendingFollowUps preserves in-flight dispatchStartedAt send and stops subsequent steps", async () => {
+    const { mailbox, contact, campaign, t0, t1 } = await seedProductionFixture();
+    await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Init",
+        html: "<p>Init</p>",
+        text: "Init",
+        messageId: `<dc-sa-s0-${Date.now()}@focusrealm.test>`,
+        status: "SENT",
+        stepIndex: 0,
+        sentAt: new Date("2026-12-21T10:00:00.000Z"),
+        templateId: t0.id,
+        mailboxId: mailbox.id,
+      },
+    });
+    const fu1 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Re: Init",
+        html: "<p>FU1</p>",
+        text: "FU1",
+        messageId: `<dc-sa-fu1-${Date.now()}@focusrealm.test>`,
+        status: "PENDING",
+        stepIndex: 1,
+        approvedAt: new Date(Date.now() - 60_000),
+        scheduledFor: new Date(Date.now() - 60_000),
+        templateId: t1.id,
+        mailboxId: mailbox.id,
+        sentByUserId: campaign.createdById,
+      },
+    });
+    await prisma.campaignRecipientState.create({
+      data: { campaignId: campaign.id, contactId: contact.id, email: contact.email, state: "FOLLOW_UP_SCHEDULED", currentStepIndex: 0, nextStepIndex: 1 },
+    });
+
+    const smtpEntered = createDeferred();
+    const allowSmtpFinish = createDeferred();
+    setTransport({
+      async send() {
+        smtpEntered.resolve();
+        await allowSmtpFinish.promise;
+        return { accepted: [contact.email], rejected: [], response: "250 OK" };
+      },
+      async verify() {},
+    } as any);
+
+    const prevImap = env.IMAP_POLL_ENABLED;
+    (env as any).IMAP_POLL_ENABLED = true;
+    try {
+      const dispatchPromise = sendOneDetailed({
+        id: campaign.id,
+        fromName: campaign.fromName,
+        fromEmail: campaign.fromEmail,
+        replyTo: null,
+        mailboxId: mailbox.id,
+        createdById: campaign.createdById,
+      });
+
+      await smtpEntered.promise;
+      await stopAllPendingFollowUps(campaign.id, "Stop all during SMTP");
+
+      expect((await prisma.send.findUniqueOrThrow({ where: { id: fu1.id } })).status).toBe("CLAIMED");
+
+      allowSmtpFinish.resolve();
+      expect(await dispatchPromise).toBe("sent");
+
+      expect((await prisma.send.findUniqueOrThrow({ where: { id: fu1.id } })).status).toBe("SENT");
+      expect(await prisma.send.count({ where: { campaignId: campaign.id, email: contact.email, stepIndex: 2 } })).toBe(0);
+    } finally {
+      (env as any).IMAP_POLL_ENABLED = prevImap;
+      allowSmtpFinish.resolve();
+    }
+  });
+
+  it("P1: cancelCampaign prevents concurrent onStepSent from creating PENDING follow-ups", async () => {
+    const { contact, campaign, t0, req } = await seedProductionFixture();
+    const s0 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Init",
+        html: "<p>Init</p>",
+        text: "Init",
+        messageId: `<dc-can-s0-${Date.now()}@focusrealm.test>`,
+        status: "SENT",
+        stepIndex: 0,
+        sentAt: new Date("2026-12-21T10:00:00.000Z"),
+        templateId: t0.id,
+      },
+    });
+    await prisma.campaignRecipientState.create({
+      data: { campaignId: campaign.id, contactId: contact.id, email: contact.email, state: "INITIAL_SENT", currentStepIndex: 0 },
+    });
+
+    await Promise.all([
+      cancelCampaign(req, campaign.id),
+      onStepSent(s0.id),
+    ]);
+
+    expect((await prisma.campaign.findUniqueOrThrow({ where: { id: campaign.id } })).status).toBe("CANCELLED");
+    expect(await prisma.send.count({ where: { campaignId: campaign.id, status: "PENDING" } })).toBe(0);
   });
 });

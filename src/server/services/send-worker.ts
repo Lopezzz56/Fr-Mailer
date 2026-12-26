@@ -366,16 +366,58 @@ export async function getMailboxBudgets(dailyLimit = env.DAILY_SEND_LIMIT): Prom
  * Self-hosted (single process) calls this at boot with olderThanMs = 0. Serverless passes a
  * threshold longer than any function can run, so another instance's in-flight send is untouched.
  */
-export async function recoverInterruptedSends(olderThanMs = 0): Promise<number> {
-  const { count } = await prisma.send.updateMany({
-    where: { status: "CLAIMED", ...(olderThanMs ? { claimedAt: { lt: new Date(Date.now() - olderThanMs) } } : {}) },
-    data: {
-      status: "UNKNOWN",
-      lastError:
-        "Sending was interrupted while this message was being handed to the mailbox. It may or may not have been delivered.",
-    },
-  });
-  return count;
+/**
+ * Recovers interrupted CLAIMED sends left behind by a crashed/timed-out worker.
+ *
+ * Policy (PR #6):
+ * - When `olderThanMs === 0` (explicit boot recovery): marks all CLAIMED sends UNKNOWN so
+ *   nothing is ever resent automatically (conservative handling for legacy rows with NULL
+ *   `dispatchStartedAt` that may already be inside SMTP during a rollout).
+ * - When `olderThanMs > 0` (periodic/tick recovery):
+ *     1. Pre-dispatch CLAIMED rows (`dispatchStartedAt IS NULL`) use `claimedAt < now - olderThanMs`.
+ *     2. Dispatch-started CLAIMED rows (`dispatchStartedAt IS NOT NULL`) use a separate
+ *        `dispatchStartedAt < now - dispatchStaleMs` cutoff so a recently dispatch-started
+ *        email is NEVER marked UNKNOWN merely because its original `claimedAt` is old.
+ */
+export async function recoverInterruptedSends(
+  olderThanMs = 0,
+  dispatchStaleMs = olderThanMs
+): Promise<number> {
+  const data = {
+    status: "UNKNOWN" as const,
+    lastError:
+      "Sending was interrupted while this message was being handed to the mailbox. It may or may not have been delivered.",
+  };
+
+  if (!olderThanMs) {
+    const { count } = await prisma.send.updateMany({
+      where: { status: "CLAIMED" },
+      data,
+    });
+    return count;
+  }
+
+  const preDispatchCutoff = new Date(Date.now() - olderThanMs);
+  const inFlightCutoff = new Date(Date.now() - dispatchStaleMs);
+
+  const [preDispatch, inFlight] = await Promise.all([
+    prisma.send.updateMany({
+      where: {
+        status: "CLAIMED",
+        dispatchStartedAt: null,
+        claimedAt: { lt: preDispatchCutoff },
+      },
+      data,
+    }),
+    prisma.send.updateMany({
+      where: {
+        status: "CLAIMED",
+        dispatchStartedAt: { not: null, lt: inFlightCutoff },
+      },
+      data,
+    }),
+  ]);
+  return preDispatch.count + inFlight.count;
 }
 
 // ---------------------------------------------------------------------------

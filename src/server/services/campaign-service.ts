@@ -29,6 +29,7 @@ import {
 } from "./template-selection.js";
 import { initializeRecipientStates } from "./sequence-service.js";
 import { buildApprovedSequenceSnapshot, updateSnapshotScheduleConfig } from "./sequence-snapshot.js";
+import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
@@ -1642,8 +1643,55 @@ export async function reassignCampaign(
 export async function cancelCampaign(req: Request, id: string) {
   await prisma.$transaction(async (tx) => {
     await transition(tx, id, ["DRAFT", "PENDING_APPROVAL", "APPROVED", "SENDING", "PAUSED"], { status: "CANCELLED", cancelledAt: new Date() }, "This campaign has already finished.");
-    // A message already handed to SMTP (CLAIMED) is left to finish and be recorded honestly
-    const cancelled = await tx.send.updateMany({ where: { campaignId: id, status: "PENDING" }, data: { status: "CANCELLED" } });
+
+    // Acquire per-(campaignId, email) recipient locks in deterministic sorted order so
+    // cancellation serializes cleanly with onStepSent and dispatch-start.
+    const [pendingSends, activeStates] = await Promise.all([
+      tx.send.findMany({
+        where: {
+          campaignId: id,
+          OR: [{ status: "PENDING" }, { status: "CLAIMED", dispatchStartedAt: null }],
+        },
+        select: { email: true },
+      }),
+      tx.campaignRecipientState.findMany({
+        where: {
+          campaignId: id,
+          state: { in: ["PENDING_INITIAL", "INITIAL_SENT", "FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+        },
+        select: { email: true },
+      }),
+    ]);
+    const sortedEmails = Array.from(
+      new Set([
+        ...pendingSends.map((s) => s.email.toLowerCase()),
+        ...activeStates.map((s) => s.email.toLowerCase()),
+      ])
+    ).sort();
+    for (const email of sortedEmails) {
+      await acquireRecipientLock(tx, id, email);
+    }
+
+    // Preserve in-flight sends (`CLAIMED` with `dispatchStartedAt IS NOT NULL`) to finish and record honestly.
+    const cancelled = await tx.send.updateMany({
+      where: {
+        campaignId: id,
+        OR: [{ status: "PENDING" }, { status: "CLAIMED", dispatchStartedAt: null }],
+      },
+      data: { status: "CANCELLED", skipReason: "Campaign cancelled" },
+    });
+    await tx.campaignRecipientState.updateMany({
+      where: {
+        campaignId: id,
+        state: { in: ["PENDING_INITIAL", "INITIAL_SENT", "FOLLOW_UP_SCHEDULED", "AWAITING_APPROVAL", "PAUSED"] },
+      },
+      data: {
+        state: "CANCELLED",
+        cancelledReason: "Campaign cancelled",
+        nextActionAt: null,
+        nextStepIndex: null,
+      },
+    });
     await audit(req, { action: "campaign.cancel", entityType: "Campaign", entityId: id, metadata: { unsent: cancelled.count } }, tx);
   });
 }
