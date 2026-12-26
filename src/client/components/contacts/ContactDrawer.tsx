@@ -300,6 +300,61 @@ export function ContactDrawer({ contactId, onClose }: { contactId: string; onClo
               <p className="text-xs text-ink-faint">Added {formatDate(c.importedAt)} via {c.source ?? "manual entry"} · updated {formatDate(c.updatedAt)}</p>
             </section>
 
+            {c.person && (
+              <section className="space-y-3 rounded-lg border border-line bg-surface-muted/30 p-3.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="text-[13px] font-semibold">Person &amp; Linked Emails</h3>
+                    <p className="truncate text-xs text-ink-subtle">
+                      {c.person.displayName || [c.person.firstName, c.person.lastName].filter(Boolean).join(" ") || "Unnamed person"}
+                      {c.person.company ? ` · ${c.person.company}` : ""}
+                      {c.person.title ? ` (${c.person.title})` : ""}
+                    </p>
+                  </div>
+                  <span className="shrink-0 text-[11px] font-medium text-ink-muted">
+                    {c.person.emailCount} {c.person.emailCount === 1 ? "email" : "emails"}
+                  </span>
+                </div>
+                {c.linkedEmails && c.linkedEmails.length > 0 && (
+                  <ul className="space-y-1.5">
+                    {c.linkedEmails.map((em) => {
+                      const isCurrent = em.email.toLowerCase() === c.email.toLowerCase();
+                      return (
+                        <li
+                          key={em.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate font-medium text-ink">{em.email}</span>
+                            {isCurrent && (
+                              <span className="text-[10px] font-medium text-ink-faint">(current)</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {em.isPrimary && <Badge tone="brand">Primary</Badge>}
+                            <span className="rounded border border-line bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                              {em.type}
+                            </span>
+                            <Badge
+                              tone={
+                                em.status === "ACTIVE"
+                                  ? "success"
+                                  : em.status === "INVALID" || em.status === "BOUNCED"
+                                  ? "danger"
+                                  : "neutral"
+                              }
+                            >
+                              {em.status}
+                            </Badge>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
+
             <section>
               <div className="mb-2 flex items-center justify-between">
                 <h3 className="text-[13px] font-semibold">Lists</h3>

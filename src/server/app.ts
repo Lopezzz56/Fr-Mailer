@@ -7,6 +7,7 @@ import { errorHandler } from "./middleware/error-handler.js";
 import { loadSession, requireAuth } from "./middleware/session.js";
 import { authRouter, usersRouter } from "./routes/auth.js";
 import contactsRouter from "./routes/contacts.js";
+import personsRouter from "./routes/persons.js";
 import listsRouter from "./routes/lists.js";
 import templatesRouter from "./routes/templates.js";
 import campaignsRouter from "./routes/campaigns.js";
@@ -48,6 +49,7 @@ export function createApp() {
   api.use(requireAuth);
   api.use("/overview", overviewRouter);
   api.use("/contacts", contactsRouter);
+  api.use("/persons", personsRouter);
   api.use("/lists", listsRouter);
   api.use("/templates", templatesRouter);
   api.use("/campaigns", campaignsRouter);

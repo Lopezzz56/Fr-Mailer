@@ -11,6 +11,9 @@ import type {
   ContactDto,
   ContactListDto,
   EnrichmentDto,
+  PersonDetailDto,
+  PersonEmailAddressDto,
+  PersonSummaryDto,
   SendDto,
   SuppressionDto,
   TemplateDto,
@@ -37,11 +40,97 @@ export function asStringRecord(value: Prisma.JsonValue | undefined): Record<stri
 // Contacts & lists
 // ---------------------------------------------------------------------------
 
+export const personSummaryInclude = {
+  _count: { select: { contacts: true, emailAddresses: true } },
+} satisfies Prisma.PersonInclude;
+
+export const personDetailInclude = {
+  emailAddresses: { orderBy: [{ isPrimary: "desc" as const }, { email: "asc" as const }] },
+  contacts: {
+    select: { id: true, email: true, firstName: true, lastName: true, company: true, title: true },
+    orderBy: { email: "asc" as const },
+  },
+  _count: { select: { contacts: true, emailAddresses: true } },
+} satisfies Prisma.PersonInclude;
+
 export const contactInclude = {
   memberships: { include: { contactList: { select: { id: true, name: true, createdById: true, isShared: true } } } },
+  person: {
+    include: {
+      emailAddresses: { orderBy: [{ isPrimary: "desc" as const }, { email: "asc" as const }] },
+      _count: { select: { contacts: true, emailAddresses: true } },
+    },
+  },
 } satisfies Prisma.ContactInclude;
 
 type ContactRow = Prisma.ContactGetPayload<{ include: typeof contactInclude }>;
+type PersonEmailRow = {
+  id: string;
+  email: string;
+  isPrimary: boolean;
+  type: PersonEmailAddressDto["type"];
+  status: PersonEmailAddressDto["status"];
+  verifiedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+};
+type PersonSummaryRow = {
+  id: string;
+  displayName: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  company: string | null;
+  title: string | null;
+  phone: string | null;
+  _count: { contacts: number; emailAddresses: number };
+};
+type PersonDetailRow = Prisma.PersonGetPayload<{ include: typeof personDetailInclude }>;
+
+export function toPersonEmailAddressDto(e: PersonEmailRow): PersonEmailAddressDto {
+  return {
+    id: e.id,
+    email: e.email,
+    isPrimary: e.isPrimary,
+    type: e.type,
+    status: e.status,
+    verifiedAt: iso(e.verifiedAt),
+    createdAt: e.createdAt.toISOString(),
+    updatedAt: e.updatedAt.toISOString(),
+  };
+}
+
+export function toPersonSummaryDto(p: PersonSummaryRow): PersonSummaryDto {
+  return {
+    id: p.id,
+    displayName: p.displayName,
+    firstName: p.firstName,
+    lastName: p.lastName,
+    company: p.company,
+    title: p.title,
+    phone: p.phone,
+    emailCount: p._count.emailAddresses,
+    contactCount: p._count.contacts,
+  };
+}
+
+export function toPersonDetailDto(p: PersonDetailRow): PersonDetailDto {
+  return {
+    ...toPersonSummaryDto(p),
+    notes: p.notes,
+    createdById: p.createdById,
+    createdAt: p.createdAt.toISOString(),
+    updatedAt: p.updatedAt.toISOString(),
+    emailAddresses: p.emailAddresses.map(toPersonEmailAddressDto),
+    contacts: p.contacts.map((c) => ({
+      id: c.id,
+      email: c.email,
+      firstName: c.firstName,
+      lastName: c.lastName,
+      company: c.company,
+      title: c.title,
+    })),
+  };
+}
 
 let cachedSuppressions: { map: Map<string, { reason: any; createdAt: Date }>; expiresAt: number } | null = null;
 const SUPPRESSIONS_CACHE_TTL_MS = 60_000;
@@ -91,6 +180,9 @@ export async function toContactDtos(rows: ContactRow[], userId?: string): Promis
         .filter((m) => !userId || m.contactList.createdById === userId || m.contactList.isShared)
         .map((m) => ({ id: m.contactList.id, name: m.contactList.name })),
       suppression: s ? { reason: s.reason, createdAt: s.createdAt.toISOString() } : null,
+      personId: c.personId ?? null,
+      person: c.person ? toPersonSummaryDto(c.person) : null,
+      linkedEmails: c.person?.emailAddresses ? c.person.emailAddresses.map(toPersonEmailAddressDto) : [],
     };
   });
 }
