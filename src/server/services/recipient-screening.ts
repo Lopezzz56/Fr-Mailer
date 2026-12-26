@@ -7,6 +7,7 @@ import type { Request } from "express";
 import prisma from "../db.js";
 import { AppError } from "../middleware/error-handler.js";
 import { audit } from "../lib/audit.js";
+import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import {
   ACTIVE_CONVERSATION_STATUSES,
   GENUINELY_ACTIVE_CAMPAIGN_STATUSES,
@@ -666,6 +667,15 @@ export async function applyScreeningDecisions(
 
   await prisma.$transaction(
     async (tx) => {
+      // Coordinate screening decisions with SMTP dispatch-start using deterministic sorted
+      // per-(campaignId, email) advisory locks to prevent deadlocks on bulk updates.
+      const lockEmails = Array.from(
+        new Set(eligibleTargets.map((r) => r.email.toLowerCase().trim()))
+      ).sort();
+      for (const email of lockEmails) {
+        await acquireRecipientLock(tx, campaignId, email);
+      }
+
       for (const [evidenceHash, batchEmails] of byHash.entries()) {
         for (let i = 0; i < batchEmails.length; i += 500) {
           await tx.campaignRecipientScreening.updateMany({

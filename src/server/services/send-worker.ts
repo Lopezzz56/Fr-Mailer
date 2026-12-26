@@ -21,7 +21,7 @@ import { isInboxMonitoringSafe } from "./inbox-monitor.js";
 import { onStepSent } from "./sequence-service.js";
 import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
 import { isMeetingBooked } from "./conversation-service.js";
-import { acquireRecipientLock } from "../lib/recipient-lock.js";
+import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
 import {
   CampaignScheduleConfigSchema,
   isAfterEndDate,
@@ -967,14 +967,17 @@ export async function sendOneDetailed(campaign: {
 
   // P0 #1 + PR #6 Dispatch-Start Boundary:
   // Inside a short PostgreSQL transaction (NO SMTP network I/O held under lock!), acquire the
-  // shared per-(campaignId, email) advisory lock, re-check claim ownership, campaign status,
-  // terminal recipient state, and booked-meeting status, then perform the conditional
+  // canonical locks in strict order:
+  //   1. Global email suppression lock: `pr6:suppression:<email-lower>`
+  //   2. Campaign-recipient lock:       `pr6:recipient:<campaignId>:<email-lower>`
+  // Re-check claim ownership, campaign status, active global suppression, campaign screening
+  // exclusion, terminal recipient state, and booked-meeting status, then perform the conditional
   // dispatch-start transition (`claimedAt = now()`).
   //
   // In-flight semantics:
-  // - If meeting booking wins the lock BEFORE this transaction commits, the Send is cancelled
-  //   and NO email is handed to SMTP.
-  // - Once this transaction commits, the lock is released and the message is IN FLIGHT to SMTP.
+  // - If suppression, unsubscribe, screening exclusion, or meeting booking wins the lock BEFORE
+  //   this transaction commits, the Send is cancelled/skipped and NO email is handed to SMTP.
+  // - Once this transaction commits, the locks are released and the message is IN FLIGHT to SMTP.
   //   An in-flight SMTP message cannot reliably be recalled.
   const claimWhere: Prisma.SendWhereInput = {
     id: send.id,
@@ -982,11 +985,26 @@ export async function sendOneDetailed(campaign: {
     ...(send.attempts !== undefined ? { attempts: send.attempts } : {}),
   };
   const runDispatchStartGate = async (tx: typeof prisma | Prisma.TransactionClient) => {
-    await acquireRecipientLock(tx, campaign.id, send.email);
+    await acquireEmailAndRecipientLocks(tx, campaign.id, send.email);
 
-    const [freshSend, freshCampaign, freshRecipientState, freshConversation] = await Promise.all([
+    const [
+      freshSend,
+      freshCampaign,
+      freshSuppression,
+      freshScreening,
+      freshRecipientState,
+      freshConversation,
+    ] = await Promise.all([
       tx.send.findUnique({ where: { id: send.id }, select: { status: true, attempts: true } }),
       tx.campaign.findUnique({ where: { id: campaign.id }, select: { status: true } }),
+      tx.suppressionEntry?.findUnique?.({
+        where: { email: send.email },
+        select: { expiresAt: true },
+      }) ?? Promise.resolve(null),
+      tx.campaignRecipientScreening?.findUnique?.({
+        where: { campaignId_email: { campaignId: campaign.id, email: send.email.toLowerCase() } },
+        select: { decision: true },
+      }) ?? Promise.resolve(null),
       tx.campaignRecipientState?.findUnique?.({
         where: { campaignId_email: { campaignId: campaign.id, email: send.email } },
         select: { state: true },
@@ -1021,6 +1039,36 @@ export async function sendOneDetailed(campaign: {
         data: { status: "PENDING", attempts: { decrement: 1 } },
       });
       return "deferred" as const;
+    }
+    if (
+      freshSuppression &&
+      (!freshSuppression.expiresAt || freshSuppression.expiresAt > new Date())
+    ) {
+      await tx.send.updateMany({
+        where: claimWhere,
+        data: { status: "SKIPPED", skipReason: "Suppressed before dispatch" },
+      });
+      await tx.campaignRecipientState?.updateMany?.({
+        where: {
+          campaignId: campaign.id,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "SUPPRESSED",
+          cancelledReason: "Suppressed before dispatch",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      return "skipped" as const;
+    }
+    if (freshScreening?.decision === "EXCLUDE") {
+      await tx.send.updateMany({
+        where: claimWhere,
+        data: { status: "SKIPPED", skipReason: "Excluded by recipient screening before dispatch" },
+      });
+      return "skipped" as const;
     }
     if (
       freshRecipientState &&
@@ -1095,12 +1143,15 @@ export async function sendOneDetailed(campaign: {
           data: { status: "FAILED", lastError: `Rejected: ${outcome.message}`, ...(outcome.badAddress ? { bouncedAt: new Date() } : {}) },
         });
         if (outcome.badAddress) {
-          await prisma.suppressionEntry.upsert({
-            where: { email: send.email },
-            update: {},
-            create: { email: send.email, reason: "HARD_BOUNCE", source: "smtp-rejection", campaignId: campaign.id, metadata: { message: outcome.message } },
+          await prisma.$transaction(async (tx) => {
+            await acquireEmailAndRecipientLocks(tx, campaign.id, send.email);
+            await tx.suppressionEntry.upsert({
+              where: { email: send.email },
+              update: {},
+              create: { email: send.email, reason: "HARD_BOUNCE", source: "smtp-rejection", campaignId: campaign.id, metadata: { message: outcome.message } },
+            });
+            await tx.sendEvent.create({ data: { sendId: send.id, type: "HARD_BOUNCE", occurredAt: new Date(), detail: { diagnostic: outcome.message, via: "smtp" } } });
           });
-          await prisma.sendEvent.create({ data: { sendId: send.id, type: "HARD_BOUNCE", occurredAt: new Date(), detail: { diagnostic: outcome.message, via: "smtp" } } });
         }
         break;
       case "temporary":

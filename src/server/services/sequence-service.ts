@@ -15,7 +15,7 @@ import { revalidateSendAuthority } from "./sender-identity.js";
 import { storedAttachments } from "./template-storage.js";
 import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
 import { isMeetingBooked } from "./conversation-service.js";
-import { acquireRecipientLock } from "../lib/recipient-lock.js";
+import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
 import {
@@ -332,7 +332,30 @@ export async function onStepSent(
   // conditionally updating recipient state. Prevents a concurrent meeting booking from being
   // overwritten or followed by a newly created sendable follow-up.
   const commitFollowUp = async (tx: Tx | typeof prisma) => {
-    await acquireRecipientLock(tx, send.campaignId, send.email);
+    await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
+
+    // Re-check global suppression under the lock so a concurrent unsubscribe/suppression
+    // cannot be followed by a newly created sendable follow-up.
+    const freshSuppression = await tx.suppressionEntry?.findUnique?.({
+      where: { email: send.email },
+    });
+    if (freshSuppression && (!freshSuppression.expiresAt || freshSuppression.expiresAt > new Date())) {
+      await tx.campaignRecipientState.updateMany({
+        where: {
+          campaignId: send.campaignId,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "SUPPRESSED",
+          cancelledReason: "Suppression detected before next step",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await markScheduled(tx);
+      return;
+    }
 
     const freshState = await tx.campaignRecipientState.findUnique({
       where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },

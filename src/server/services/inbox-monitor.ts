@@ -14,6 +14,7 @@ import {
 } from "./personal-mailbox.js";
 import { classifyIncoming, classifyReplySentiment, type IncomingMessage } from "./inbox-classifier.js";
 import { stopSequenceForRecipient } from "./sequence-service.js";
+import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
 import { recordInboundReplyToConversation } from "./conversation-service.js";
 
 const STATE_KEY = "imap.state";
@@ -233,6 +234,7 @@ async function applyClassification(message: IncomingMessage, domain: string, mai
       const already = await prisma.sendEvent.findFirst({ where: { sendId: send.id, type } });
       if (already) continue;
       await prisma.$transaction(async (tx) => {
+        await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
         await tx.sendEvent.create({ data: { sendId: send.id, type, occurredAt: message.date, detail: { diagnostic: result.diagnostic, from: message.from } } });
         if (result.hard) {
           await tx.send.update({
@@ -335,6 +337,7 @@ async function applyClassification(message: IncomingMessage, domain: string, mai
           });
 
           if (sentiment.sentiment === "UNSUBSCRIBE") {
+            await acquireEmailAndRecipientLocks(tx, send.campaignId, send.email);
             await tx.suppressionEntry.upsert({
               where: { email: send.email },
               update: {},

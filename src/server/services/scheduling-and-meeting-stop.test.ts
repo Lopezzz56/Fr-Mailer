@@ -152,6 +152,7 @@ describe("PR #6 — Schedule Snapshot Sync & Meeting-Booked Dispatch Boundary (U
       automationMode: "AUTOMATIC",
     } as any);
     vi.spyOn(prisma.suppressionEntry, "findUnique").mockResolvedValue(null);
+    vi.spyOn(prisma.campaignRecipientScreening, "findUnique").mockResolvedValue(null);
     vi.spyOn(prisma.contact, "findUnique").mockResolvedValue({
       emailVerificationStatus: "VALID",
       emailVerificationReason: null,

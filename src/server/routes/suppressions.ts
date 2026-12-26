@@ -5,6 +5,7 @@ import prisma from "../db.js";
 import { asyncHandler, AppError } from "../middleware/error-handler.js";
 import { requirePermission } from "../middleware/session.js";
 import { audit } from "../lib/audit.js";
+import { acquireSuppressionLock } from "../lib/recipient-lock.js";
 import { ok, okPage, searchParam, skipTake } from "../lib/http.js";
 import { toSuppressionDto } from "../lib/serialize.js";
 import { IdSchema, PaginationQuerySchema, SuppressionInputSchema, SuppressionReasonSchema } from "../../shared/types.js";
@@ -35,12 +36,25 @@ router.post(
   requirePermission("suppressions.add"),
   asyncHandler(async (req, res) => {
     const input = SuppressionInputSchema.parse(req.body);
-    const existing = await prisma.suppressionEntry.findUnique({ where: { email: input.email } });
-    if (existing) throw AppError.conflict("DUPLICATE", "This address is already on the suppression list.");
-    const entry = await prisma.suppressionEntry.create({
-      data: { email: input.email, reason: input.reason, source: `manual:${req.user!.name}`, metadata: input.note ? { note: input.note } : {} },
+    const entry = await prisma.$transaction(async (tx) => {
+      await acquireSuppressionLock(tx, input.email);
+      const existing = await tx.suppressionEntry.findUnique({ where: { email: input.email } });
+      if (existing) throw AppError.conflict("DUPLICATE", "This address is already on the suppression list.");
+      const created = await tx.suppressionEntry.create({
+        data: {
+          email: input.email,
+          reason: input.reason,
+          source: `manual:${req.user!.name}`,
+          metadata: input.note ? { note: input.note } : {},
+        },
+      });
+      await audit(
+        req,
+        { action: "suppression.add", entityType: "SuppressionEntry", entityId: created.id, metadata: { email: created.email, reason: created.reason } },
+        tx
+      );
+      return created;
     });
-    await audit(req, { action: "suppression.add", entityType: "SuppressionEntry", entityId: entry.id, metadata: { email: entry.email, reason: entry.reason } });
     ok(res, toSuppressionDto(entry), 201);
   })
 );
