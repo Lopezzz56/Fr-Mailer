@@ -177,8 +177,8 @@ describe("PR #7A — Person Identity Read APIs & Contact DTO Extension (PostgreS
 
     expect(linkedDto.personId).toBe(person.id);
     expect(linkedDto.person.emailCount).toBe(2);
-    expect(linkedDto.linkedEmails).toHaveLength(2);
-    expect(linkedDto.linkedEmails[0].isPrimary).toBe(true);
+    // List endpoint uses lightweight summary include — does not load full emailAddresses array
+    expect(linkedDto.linkedEmails).toBeUndefined();
 
     expect(unlinkedDto.personId).toBeNull();
     expect(unlinkedDto.person).toBeNull();
@@ -188,5 +188,6 @@ describe("PR #7A — Person Identity Read APIs & Contact DTO Extension (PostgreS
     expect(detailRes.status).toBe(200);
     expect(detailRes.body.data.personId).toBe(person.id);
     expect(detailRes.body.data.linkedEmails).toHaveLength(2);
+    expect(detailRes.body.data.linkedEmails[0].isPrimary).toBe(true);
   });
 });

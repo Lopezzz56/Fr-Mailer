@@ -8,7 +8,7 @@ import { asyncHandler, AppError } from "../middleware/error-handler.js";
 import { requirePermission } from "../middleware/session.js";
 import { audit } from "../lib/audit.js";
 import { ok, okPage, searchParam, skipTake } from "../lib/http.js";
-import { contactInclude, toContactDtos, toSendDto } from "../lib/serialize.js";
+import { contactInclude, contactListInclude, toContactDtos, toSendDto } from "../lib/serialize.js";
 import { parseWorkbook, planImport, runImport, selectSheet, suggestMapping, validateMapping } from "../services/contact-import.js";
 import {
   VERIFICATION_STALE_MS,
@@ -87,7 +87,7 @@ router.get(
     }
 
     const [rows, total] = await Promise.all([
-      prisma.contact.findMany({ where, include: contactInclude, orderBy: { importedAt: "desc" }, ...skipTake(page, pageSize) }),
+      prisma.contact.findMany({ where, include: contactListInclude, orderBy: { importedAt: "desc" }, ...skipTake(page, pageSize) }),
       prisma.contact.count({ where }),
     ]);
     const dtos = await toContactDtos(rows, userId);

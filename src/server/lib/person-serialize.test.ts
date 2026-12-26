@@ -49,6 +49,51 @@ describe("PR #7A — Person Identity Serializers & ContactDto Backward Compatibi
     expect(dto!.linkedEmails).toEqual([]);
   });
 
+  it("serializes contact list row with person summary and count without requiring emailAddresses", async () => {
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    const [dto] = await toContactDtos([
+      {
+        id: "c-2",
+        email: "asha@seaside.com",
+        firstName: "Asha",
+        lastName: "Mehta",
+        company: "Seaside Hotels",
+        title: "GM",
+        phone: null,
+        customFields: {},
+        source: "manual",
+        importedAt: now,
+        updatedAt: now,
+        hotelSegment: null,
+        hotelSegmentConfidence: null,
+        hotelSegmentStatus: null,
+        contactPersona: null,
+        contactPersonaConfidence: null,
+        contactPersonaStatus: null,
+        emailVerificationStatus: "VALID",
+        emailVerificationReason: null,
+        emailVerifiedAt: now,
+        createdById: null,
+        personId: "p-1",
+        memberships: [],
+        person: {
+          id: "p-1",
+          displayName: "Asha Mehta",
+          firstName: "Asha",
+          lastName: "Mehta",
+          company: "Seaside Hotels",
+          title: "GM",
+          phone: null,
+          _count: { contacts: 2, emailAddresses: 3 },
+        },
+      } as any,
+    ]);
+
+    expect(dto!.personId).toBe("p-1");
+    expect(dto!.person?.emailCount).toBe(3);
+    expect(dto!.linkedEmails).toBeUndefined();
+  });
+
   it("serializes Person summary, detail, and email addresses accurately", async () => {
     const now = new Date("2026-12-26T10:00:00.000Z");
     const emailRow = {

@@ -53,6 +53,11 @@ export const personDetailInclude = {
   _count: { select: { contacts: true, emailAddresses: true } },
 } satisfies Prisma.PersonInclude;
 
+export const contactListInclude = {
+  memberships: { include: { contactList: { select: { id: true, name: true, createdById: true, isShared: true } } } },
+  person: { include: personSummaryInclude },
+} satisfies Prisma.ContactInclude;
+
 export const contactInclude = {
   memberships: { include: { contactList: { select: { id: true, name: true, createdById: true, isShared: true } } } },
   person: {
@@ -63,7 +68,9 @@ export const contactInclude = {
   },
 } satisfies Prisma.ContactInclude;
 
-type ContactRow = Prisma.ContactGetPayload<{ include: typeof contactInclude }>;
+type ContactListRow = Prisma.ContactGetPayload<{ include: typeof contactListInclude }>;
+type ContactDetailRow = Prisma.ContactGetPayload<{ include: typeof contactInclude }>;
+type ContactRow = ContactListRow | ContactDetailRow;
 type PersonEmailRow = {
   id: string;
   email: string;
@@ -182,7 +189,11 @@ export async function toContactDtos(rows: ContactRow[], userId?: string): Promis
       suppression: s ? { reason: s.reason, createdAt: s.createdAt.toISOString() } : null,
       personId: c.personId ?? null,
       person: c.person ? toPersonSummaryDto(c.person) : null,
-      linkedEmails: c.person?.emailAddresses ? c.person.emailAddresses.map(toPersonEmailAddressDto) : [],
+      ...("person" in c && c.person && "emailAddresses" in c.person && Array.isArray(c.person.emailAddresses)
+        ? { linkedEmails: c.person.emailAddresses.map(toPersonEmailAddressDto) }
+        : c.person
+        ? {}
+        : { linkedEmails: [] }),
     };
   });
 }

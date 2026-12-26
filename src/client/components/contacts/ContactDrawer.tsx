@@ -315,6 +315,9 @@ export function ContactDrawer({ contactId, onClose }: { contactId: string; onClo
                     {c.person.emailCount} {c.person.emailCount === 1 ? "email" : "emails"}
                   </span>
                 </div>
+                <p className="text-[11px] text-ink-faint">
+                  Address statuses below are stored on the person record and are separate from the contact&apos;s latest email verification check above.
+                </p>
                 {c.linkedEmails && c.linkedEmails.length > 0 && (
                   <ul className="space-y-1.5">
                     {c.linkedEmails.map((em) => {

@@ -93,7 +93,7 @@ export function ContactsTable({ listId, listName, emptyAction }: { listId?: stri
       key: "name",
       header: "Contact",
       cell: (c) => {
-        const linkedCount = c.linkedEmails?.length ?? 0;
+        const linkedCount = c.person?.emailCount ?? c.linkedEmails?.length ?? 0;
         return (
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
