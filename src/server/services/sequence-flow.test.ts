@@ -12,6 +12,10 @@ describe("Follow-up Sequence End-to-End Workflow & Safeguards", () => {
     const template1Id = "tpl-step-1";
 
     vi.spyOn(prisma.conversation, "findUnique").mockResolvedValue(null);
+    vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
+      typeof arg === "function" ? arg(prisma) : Promise.all(arg)
+    );
+    vi.spyOn(prisma, "$executeRaw").mockResolvedValue(1 as any);
 
     // 1. Setup mock campaign with Approval Required mode and 2 sequence steps
     (vi.spyOn(prisma.campaign, "findUnique") as any).mockImplementation(async () => {

@@ -26,6 +26,10 @@ describe("Production Readiness Audit - Follow-Up Sequence & Background Processin
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(prisma.conversation, "findUnique").mockResolvedValue(null);
+    vi.spyOn(prisma, "$transaction").mockImplementation(async (arg: any) =>
+      typeof arg === "function" ? arg(prisma) : Promise.all(arg)
+    );
+    vi.spyOn(prisma, "$executeRaw").mockResolvedValue(1 as any);
     // Default safe mocks for count to avoid DB connections in finishIfDone
     vi.spyOn(prisma.send, "count").mockResolvedValue(1);
     vi.spyOn(prisma.campaignRecipientState, "count").mockResolvedValue(1);

@@ -4,6 +4,9 @@ import { buildApprovedSequenceSnapshot, parseApprovedSequenceSnapshot } from "./
 import { onStepSent } from "./sequence-service.js";
 import { rescheduleRemainingCampaign } from "./campaign-service.js";
 import { updateConversation, isMeetingBooked } from "./conversation-service.js";
+import { getCampaignAnalytics } from "./analytics-service.js";
+import { listCampaignRecipients } from "./campaign-recipients.js";
+import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import { storedAttachments } from "./template-storage.js";
 import { formatDateKeyInZone, getZonedParts } from "../../shared/scheduling.js";
 import type { Request } from "express";
@@ -449,5 +452,229 @@ describe("PR #6 — Sequence Scheduling & Meeting Stop (PostgreSQL Integration)"
     const s0After = await prisma.send.findUniqueOrThrow({ where: { id: s0.id } });
     expect(s0After.followUpScheduledAt).not.toBeNull();
     expect(s0After.followUpRecoveryNeeded).toBe(false);
+  });
+
+  it("serializes concurrent onStepSent and meeting booking via advisory lock so no pending follow-up survives", async () => {
+    const { campaign, contactA, t0 } = await seedCampaignFixture();
+
+    const s0 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        email: contactA.email,
+        subject: "Race Init",
+        html: "<p>Init</p>",
+        text: "Init",
+        messageId: `<pr6-race-s0-${Date.now()}@focusrealm.org>`,
+        status: "SENT",
+        stepIndex: 0,
+        sentAt: new Date("2026-12-21T10:00:00.000Z"),
+        templateId: t0.id,
+      },
+    });
+    await prisma.campaignRecipientState.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        email: contactA.email,
+        state: "INITIAL_SENT",
+        currentStepIndex: 0,
+        lastSentAt: s0.sentAt,
+      },
+    });
+    const conv = await prisma.conversation.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        recipientEmail: contactA.email,
+        subject: "Race Init",
+        status: "NEEDS_REPLY",
+        initialSendId: s0.id,
+      },
+    });
+
+    // Fire follow-up creation and meeting booking concurrently against PostgreSQL 16
+    await Promise.all([
+      onStepSent(s0.id),
+      updateConversation(conv.id, {
+        status: "MEETING_SCHEDULED",
+        meetingStatus: "BOOKED",
+        meetingAt: new Date("2026-12-30T10:00:00.000Z"),
+      }),
+    ]);
+
+    // Now cancel the meeting — must NOT leave any pending follow-up or restart the sequence
+    const cancelledDto = await updateConversation(conv.id, { meetingStatus: "CANCELLED" });
+    expect(cancelledDto.status).toBe("CLOSED");
+    expect(cancelledDto.meetingStatus).toBe("CANCELLED");
+
+    const pendingFollowUps = await prisma.send.findMany({
+      where: { campaignId: campaign.id, email: contactA.email, stepIndex: { gt: 0 }, status: "PENDING" },
+    });
+    expect(pendingFollowUps).toHaveLength(0);
+
+    const state = await prisma.campaignRecipientState.findUniqueOrThrow({
+      where: { campaignId_email: { campaignId: campaign.id, email: contactA.email } },
+    });
+    expect(state.state).toBe("CANCELLED");
+  });
+
+  it("blocks dispatch-start gate under the same advisory lock until meeting booking commits", async () => {
+    const { campaign, contactA, t0, t1 } = await seedCampaignFixture();
+
+    const claimedFu = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        email: contactA.email,
+        subject: "FU1",
+        html: "<p>FU1</p>",
+        text: "FU1",
+        messageId: `<pr6-lock-fu1-${Date.now()}@focusrealm.org>`,
+        status: "CLAIMED",
+        attempts: 1,
+        stepIndex: 1,
+        scheduledFor: new Date("2026-12-24T10:00:00.000Z"),
+        templateId: t1.id,
+      },
+    });
+    await prisma.campaignRecipientState.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        email: contactA.email,
+        state: "FOLLOW_UP_SCHEDULED",
+        currentStepIndex: 0,
+        nextStepIndex: 1,
+        nextActionAt: claimedFu.scheduledFor,
+      },
+    });
+    const conv = await prisma.conversation.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        recipientEmail: contactA.email,
+        subject: "Init",
+        status: "NEEDS_REPLY",
+        initialSendId: null,
+      },
+    });
+    const events: string[] = [];
+
+    // Transaction A holds the advisory lock, books the meeting, and commits after a brief pause
+    const bookingTx = prisma.$transaction(async (tx) => {
+      await acquireRecipientLock(tx, campaign.id, contactA.email);
+      events.push("booking-lock-acquired");
+      await new Promise((r) => setTimeout(r, 120));
+      await tx.conversation.update({
+        where: { id: conv.id },
+        data: { status: "MEETING_SCHEDULED", meetingStatus: "BOOKED", meetingAt: new Date("2026-12-30T10:00:00.000Z") },
+      });
+      await tx.campaignRecipientState.updateMany({
+        where: { campaignId: campaign.id, email: contactA.email },
+        data: { state: "CANCELLED", cancelledReason: "Meeting booked", nextActionAt: null, nextStepIndex: null },
+      });
+      events.push("booking-committing");
+    });
+
+    // Give Transaction A a head start to acquire the lock
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Transaction B represents the worker's dispatch-start gate
+    const dispatchGateTx = prisma.$transaction(async (tx) => {
+      await acquireRecipientLock(tx, campaign.id, contactA.email);
+      events.push("dispatch-gate-acquired");
+      const freshConv = await tx.conversation.findUnique({
+        where: { id: conv.id },
+        select: { status: true, meetingStatus: true, meetingAt: true },
+      });
+      if (isMeetingBooked(freshConv)) {
+        await tx.send.updateMany({
+          where: { id: claimedFu.id, status: "CLAIMED", attempts: 1 },
+          data: { status: "CANCELLED", skipReason: "Meeting booked — follow-up stopped" },
+        });
+        events.push("dispatch-aborted");
+        return "skipped";
+      }
+      return "proceed";
+    });
+
+    const [, gateResult] = await Promise.all([bookingTx, dispatchGateTx]);
+    expect(gateResult).toBe("skipped");
+    expect(events).toEqual([
+      "booking-lock-acquired",
+      "booking-committing",
+      "dispatch-gate-acquired",
+      "dispatch-aborted",
+    ]);
+    const refreshed = await prisma.send.findUniqueOrThrow({ where: { id: claimedFu.id } });
+    expect(refreshed.status).toBe("CANCELLED");
+    // Ensure unrelated stepIndex 0 / t0 reference stays unused
+    expect(t0.id).toBeTruthy();
+  });
+
+  it("keeps campaign analytics and recipient status consistent when a booked meeting is cancelled", async () => {
+    const { campaign, contactA, t0 } = await seedCampaignFixture();
+
+    const s0 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        email: contactA.email,
+        subject: "Init",
+        html: "<p>Init</p>",
+        text: "Init",
+        messageId: `<pr6-an-s0-${Date.now()}@focusrealm.org>`,
+        status: "SENT",
+        stepIndex: 0,
+        sentAt: new Date("2026-12-21T10:00:00.000Z"),
+        repliedAt: new Date("2026-12-21T12:00:00.000Z"),
+        templateId: t0.id,
+      },
+    });
+    await prisma.sendEvent.create({
+      data: {
+        sendId: s0.id,
+        type: "REPLY",
+        occurredAt: new Date("2026-12-21T12:00:00.000Z"),
+        detail: { classification: "POSITIVE", meetingBooked: false },
+      },
+    });
+    const conv = await prisma.conversation.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contactA.id,
+        recipientEmail: contactA.email,
+        subject: "Init",
+        status: "NEEDS_REPLY",
+        initialSendId: s0.id,
+      },
+    });
+
+    await updateConversation(conv.id, {
+      status: "MEETING_SCHEDULED",
+      meetingStatus: "BOOKED",
+      meetingAt: new Date("2026-12-29T10:00:00.000Z"),
+    });
+
+    const bookedAnalytics = await getCampaignAnalytics(campaign.id);
+    expect(bookedAnalytics.meetingsBookedCount).toBe(1);
+    expect(bookedAnalytics.outcomeBreakdown?.meetingBooked).toBe(1);
+    const bookedRecipients = await listCampaignRecipients(campaign.id, { page: 1, pageSize: 20 });
+    expect(bookedRecipients.items[0]?.nextActionLabel).toBe("Meeting scheduled");
+
+    // Cancel the meeting
+    await updateConversation(conv.id, { meetingStatus: "CANCELLED" });
+
+    const cancelledAnalytics = await getCampaignAnalytics(campaign.id);
+    expect(cancelledAnalytics.meetingsBookedCount).toBe(0);
+    expect(cancelledAnalytics.outcomeBreakdown?.meetingBooked).toBe(0);
+    const cancelledRecipients = await listCampaignRecipients(campaign.id, { page: 1, pageSize: 20 });
+    expect(cancelledRecipients.items[0]?.nextActionLabel).not.toBe("Meeting scheduled");
+
+    // Historical reply event preserved with meetingOutcome: "CANCELLED"
+    const replyEvent = await prisma.sendEvent.findFirstOrThrow({ where: { sendId: s0.id, type: "REPLY" } });
+    expect((replyEvent.detail as any).meetingBooked).toBe(false);
+    expect((replyEvent.detail as any).meetingOutcome).toBe("CANCELLED");
   });
 });

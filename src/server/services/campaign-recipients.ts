@@ -1,4 +1,5 @@
 import prisma from "../db.js";
+import { isMeetingBooked } from "./conversation-service.js";
 import type {
   CampaignRecipientSummaryDto,
   CampaignRecipientsResponseDto,
@@ -115,6 +116,7 @@ export async function listCampaignRecipients(
         snippet: true,
         outcome: true,
         meetingAt: true,
+        meetingStatus: true,
         lastMessageAt: true,
       },
     }),
@@ -279,9 +281,9 @@ export async function listCampaignRecipients(
     } else if (primaryConv?.status === "MEETING_COORDINATION") {
       nextActionLabel = "Coordinate meeting";
       nextActionAt = primaryConv.lastMessageAt.toISOString();
-    } else if (primaryConv?.status === "MEETING_SCHEDULED") {
+    } else if (isMeetingBooked(primaryConv)) {
       nextActionLabel = "Meeting scheduled";
-      nextActionAt = iso(primaryConv.meetingAt) ?? primaryConv.lastMessageAt.toISOString();
+      nextActionAt = iso(primaryConv?.meetingAt) ?? primaryConv?.lastMessageAt.toISOString() ?? null;
     } else if (hasUnknown) {
       nextActionLabel = "Review uncertain send";
     } else if (nextAwaiting) {

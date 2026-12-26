@@ -486,9 +486,14 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       ),
     })),
   ].sort((a, b) => a.email.localeCompare(b.email));
-  // P0 #4: Fold the COMPLETE sequence configuration (step indices, template IDs/versions/content,
-  // attachments, subject mode, delays) and scheduleConfig (windows, timezone, endDate) into contentHash
-  // so ANY change after review invalidates stale approval and requires re-review.
+  // Approval hash policy (PR #6):
+  // `contentHash` (stored as `approvedSequenceSnapshot.approvalHash`) covers IMMUTABLE
+  // campaign content & recipient identity ONLY: step indices, template IDs/versions/content,
+  // attachments, subjectMode, customSubject, purpose, and recipient pairs.
+  // Mutable operational schedule (`scheduleConfig`: timezone, initialSendAt, allowedDays,
+  // preferredTime, endDate, and step timing delays) is intentionally excluded from `contentHash`
+  // so post-approval start/reschedule operations can update the schedule atomically with an
+  // audit log entry WITHOUT falsifying or invalidating the immutable content approval hash.
   const sequenceFingerprint = [...campaign.sequenceSteps]
     .sort((a, b) => a.stepIndex - b.stepIndex)
     .map((st) => ({
@@ -503,8 +508,6 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
         .sort(),
       subjectMode: st.subjectMode,
       customSubject: st.customSubject,
-      delayDays: st.delayDays,
-      delayBusinessDaysOnly: st.delayBusinessDaysOnly,
     }));
 
   work.review.contentHash = hashString(
@@ -512,7 +515,6 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       base: work.review.contentHash,
       purpose: campaign.outreachType,
       sequence: sequenceFingerprint,
-      scheduleConfig: campaign.scheduleConfig ?? null,
       recipients: perRecipientPairs,
     })
   );
@@ -1297,7 +1299,9 @@ export async function startCampaign(req: Request, id: string, scheduleConfig?: C
         action: "campaign.start",
         entityType: "Campaign",
         entityId: id,
-        metadata: scheduleConfig ? { scheduledFor: initialAt.toISOString(), timezone: scheduleConfig.timezone } : {},
+        metadata: scheduleConfig
+          ? { scheduledFor: initialAt.toISOString(), timezone: scheduleConfig.timezone, scheduleConfig }
+          : {},
       },
       tx
     );
@@ -1460,6 +1464,7 @@ export async function rescheduleRemainingCampaign(req: Request, id: string, sche
           entityId: id,
           metadata: {
             timezone: scheduleConfig.timezone,
+            scheduleConfig,
             updatedInitial,
             updatedFollowUps,
             cancelledPastEndDate,

@@ -15,6 +15,7 @@ import { revalidateSendAuthority } from "./sender-identity.js";
 import { storedAttachments } from "./template-storage.js";
 import { parseApprovedSequenceSnapshot } from "./sequence-snapshot.js";
 import { isMeetingBooked } from "./conversation-service.js";
+import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
 import {
@@ -326,65 +327,122 @@ export async function onStepSent(
     ? "FOLLOW_UP_SCHEDULED"
     : "PAUSED";
 
-  // Create next Send record if one does not already exist
-  await db.send.upsert({
-    where: {
-      campaignId_email_stepIndex: {
-        campaignId: send.campaignId,
-        email: send.email,
-        stepIndex: nextStepIndex,
-      },
-    },
-    update: {},
-    create: {
-      id: nextSendId,
-      campaignId: send.campaignId,
-      mailboxId: mailbox?.accountId ?? campaign.mailboxId ?? null,
-      sentByUserId: campaign.createdById ?? null,
-      outreachIdentityId: campaign.outreachIdentityId ?? null,
-      contactId: send.contactId,
-      email: send.email,
-      subject: rendered.subject,
-      html: content.html,
-      text: content.text,
-      messageId: `<${nextSendId}@${domain}>`,
-      status: "PENDING",
-      stepIndex: nextStepIndex,
-      scheduledFor,
-      approvedAt,
-      inReplyToId: send.messageId,
-      templateId: nextStep.templateId,
-      templateVersion: nextStep.template.version,
-      attachments: storedAttachments(nextStep.template.attachments),
-      assignmentReason: `Sequence Step ${nextStepIndex}: ${nextStep.purpose}`,
-    },
-  });
+  // PR #6 concurrency coordination: acquire the shared per-(campaignId, email) advisory lock
+  // while re-checking recipient state + meeting status, creating the follow-up Send, and
+  // conditionally updating recipient state. Prevents a concurrent meeting booking from being
+  // overwritten or followed by a newly created sendable follow-up.
+  const commitFollowUp = async (tx: Tx | typeof prisma) => {
+    await acquireRecipientLock(tx, send.campaignId, send.email);
 
-  // Update recipient state & durably mark followUpScheduledAt on the completed Send
-  await db.campaignRecipientState.upsert({
-    where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
-    update: {
-      state: stateVal,
-      currentStepIndex: send.stepIndex,
-      nextStepIndex,
-      nextActionAt: scheduledFor,
-      lastSentAt: send.sentAt,
-      lastMessageId: send.messageId,
-      pausedReason: mode === "MANUAL" ? "Manual mode — waiting for manual send" : null,
-    },
-    create: {
-      campaignId: send.campaignId,
-      contactId: send.contactId,
-      email: send.email,
-      state: stateVal,
-      currentStepIndex: send.stepIndex,
-      nextStepIndex,
-      nextActionAt: scheduledFor,
-      lastSentAt: send.sentAt,
-      lastMessageId: send.messageId,
-    },
-  });
-  await markScheduled(db);
+    const freshState = await tx.campaignRecipientState.findUnique({
+      where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
+    });
+    if (
+      freshState?.state === "REPLY_RECEIVED" ||
+      freshState?.state === "BOUNCED" ||
+      freshState?.state === "SUPPRESSED" ||
+      freshState?.state === "CANCELLED"
+    ) {
+      await markScheduled(tx);
+      return;
+    }
+
+    const freshConv = await tx.conversation?.findUnique?.({
+      where: {
+        campaignId_recipientEmail: {
+          campaignId: send.campaignId,
+          recipientEmail: send.email.toLowerCase(),
+        },
+      },
+      select: { status: true, meetingStatus: true, meetingAt: true },
+    });
+    if (isMeetingBooked(freshConv)) {
+      await tx.campaignRecipientState.updateMany({
+        where: {
+          campaignId: send.campaignId,
+          email: send.email,
+          state: { notIn: ["REPLY_RECEIVED", "BOUNCED", "SUPPRESSED", "CANCELLED"] },
+        },
+        data: {
+          state: "CANCELLED",
+          pausedReason: "Meeting booked — follow-up stopped",
+          cancelledReason: "Meeting booked",
+          nextActionAt: null,
+          nextStepIndex: null,
+        },
+      });
+      await markScheduled(tx);
+      return;
+    }
+
+    // Create next Send record if one does not already exist
+    await tx.send.upsert({
+      where: {
+        campaignId_email_stepIndex: {
+          campaignId: send.campaignId,
+          email: send.email,
+          stepIndex: nextStepIndex,
+        },
+      },
+      update: {},
+      create: {
+        id: nextSendId,
+        campaignId: send.campaignId,
+        mailboxId: mailbox?.accountId ?? campaign.mailboxId ?? null,
+        sentByUserId: campaign.createdById ?? null,
+        outreachIdentityId: campaign.outreachIdentityId ?? null,
+        contactId: send.contactId,
+        email: send.email,
+        subject: rendered.subject,
+        html: content.html,
+        text: content.text,
+        messageId: `<${nextSendId}@${domain}>`,
+        status: "PENDING",
+        stepIndex: nextStepIndex,
+        scheduledFor,
+        approvedAt,
+        inReplyToId: send.messageId,
+        templateId: nextStep.templateId,
+        templateVersion: nextStep.template.version,
+        attachments: storedAttachments(nextStep.template.attachments),
+        assignmentReason: `Sequence Step ${nextStepIndex}: ${nextStep.purpose}`,
+      },
+    });
+
+    // Update recipient state while holding the per-(campaignId, email) advisory lock.
+    // Because `freshState` was verified non-terminal under this same lock, no concurrent
+    // meeting-booking transaction can transition it to CANCELLED before commit.
+    await tx.campaignRecipientState.upsert({
+      where: { campaignId_email: { campaignId: send.campaignId, email: send.email } },
+      update: {
+        state: stateVal,
+        currentStepIndex: send.stepIndex,
+        nextStepIndex,
+        nextActionAt: scheduledFor,
+        lastSentAt: send.sentAt,
+        lastMessageId: send.messageId,
+        pausedReason: mode === "MANUAL" ? "Manual mode — waiting for manual send" : null,
+      },
+      create: {
+        campaignId: send.campaignId,
+        contactId: send.contactId,
+        email: send.email,
+        state: stateVal,
+        currentStepIndex: send.stepIndex,
+        nextStepIndex,
+        nextActionAt: scheduledFor,
+        lastSentAt: send.sentAt,
+        lastMessageId: send.messageId,
+      },
+    });
+    await markScheduled(tx);
+  };
+
+  if (db === prisma && typeof prisma.$transaction === "function") {
+    await prisma.$transaction((tx) => commitFollowUp(tx));
+  } else {
+    await commitFollowUp(db);
+  }
 }
 
 /**
