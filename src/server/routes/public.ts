@@ -104,13 +104,6 @@ publicRouter.post(
             detail: { via: oneClick ? "one-click" : "page" },
           },
         });
-        await upsertComplianceSuppression(tx, {
-          email: fresh.email,
-          reason: "UNSUBSCRIBE",
-          source: oneClick ? "one-click" : "unsubscribe-page",
-          campaignId: fresh.campaignId,
-          metadata: { via: oneClick ? "one-click" : "page" },
-        });
         await tx.auditLog.create({
           data: {
             action: "suppression.add",
@@ -120,6 +113,18 @@ publicRouter.post(
           },
         });
       }
+
+      // Always enforce global UNSUBSCRIBE suppression even if send.unsubscribedAt was
+      // already set (e.g. Founder explicitly re-enabled the address and the recipient
+      // resubmitted the original unsubscribe link). Never downgrades HARD_BOUNCE or
+      // SPAM_COMPLAINT and remains idempotent on repeated POSTs.
+      await upsertComplianceSuppression(tx, {
+        email: fresh.email,
+        reason: "UNSUBSCRIBE",
+        source: oneClick ? "one-click" : "unsubscribe-page",
+        campaignId: fresh.campaignId,
+        metadata: { via: oneClick ? "one-click" : "page" },
+      });
 
       // Always idempotently stop the sequence and cancel any PENDING/CLAIMED follow-ups
       // for this campaign + recipient. Historical SENT rows and events are preserved.

@@ -870,4 +870,113 @@ describe("PR #6 Follow-up — Production-Path Dispatch, Screening & In-Flight Co
     expect(requeued.status).toBe("PENDING");
     expect(requeued.dispatchStartedAt).toBeNull();
   });
+
+  it("re-creates global UNSUBSCRIBE suppression when original unsubscribe link is submitted again after Founder re-enable, preserving historical timestamp and idempotency", async () => {
+    const { user, mailbox, contact, campaign, t0 } = await seedProductionFixture();
+
+    const s0 = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Init",
+        html: "<p>Init</p>",
+        text: "Init",
+        messageId: `<dc-reen-${Date.now()}@focusrealm.test>`,
+        status: "SENT",
+        stepIndex: 0,
+        sentAt: new Date("2026-12-21T10:00:00.000Z"),
+        templateId: t0.id,
+        mailboxId: mailbox.id,
+      },
+    });
+    const token = unsubscribeToken(s0.id);
+
+    // 1. Initial unsubscribe creates suppression + UNSUBSCRIBE SendEvent + AuditLog
+    expect((await postUnsubscribe(publicApp, token)).status).toBe(200);
+    const firstSendState = await prisma.send.findUniqueOrThrow({ where: { id: s0.id } });
+    expect(firstSendState.unsubscribedAt).not.toBeNull();
+    const firstUnsubAt = firstSendState.unsubscribedAt!.toISOString();
+    const sup1 = await prisma.suppressionEntry.findUniqueOrThrow({ where: { email: contact.email } });
+    expect(sup1.reason).toBe("UNSUBSCRIBE");
+
+    // 2. Founder explicitly re-enables address
+    const api = express();
+    api.use((req, _res, next) => {
+      (req as any).user = { id: user.id, email: user.email, name: user.name, role: "FOUNDER", status: "ACTIVE" };
+      next();
+    });
+    api.use("/api/suppressions", suppressionsRouter);
+    api.use(errorHandler);
+    const server = api.listen(0);
+    const { port } = server.address() as AddressInfo;
+    try {
+      const delRes = await fetch(`http://127.0.0.1:${port}/api/suppressions/${sup1.id}?confirmReenable=true`, { method: "DELETE" });
+      expect(delRes.status).toBe(200);
+    } finally {
+      server.close();
+    }
+    expect(await prisma.suppressionEntry.findUnique({ where: { email: contact.email } })).toBeNull();
+
+    // 3. Recipient submits original unsubscribe token again (twice for idempotency)
+    expect((await postUnsubscribe(publicApp, token)).status).toBe(200);
+    expect((await postUnsubscribe(publicApp, token)).status).toBe(200);
+
+    // 4. Global UNSUBSCRIBE suppression recreated, historical timestamp preserved, no duplicate events/audit logs
+    const sup2 = await prisma.suppressionEntry.findUniqueOrThrow({ where: { email: contact.email } });
+    expect(sup2.reason).toBe("UNSUBSCRIBE");
+    expect((await prisma.send.findUniqueOrThrow({ where: { id: s0.id } })).unsubscribedAt!.toISOString()).toBe(firstUnsubAt);
+    expect(await prisma.sendEvent.count({ where: { sendId: s0.id, type: "UNSUBSCRIBE" } })).toBe(1);
+    expect(await prisma.auditLog.count({ where: { entityId: s0.id, action: "suppression.add" } })).toBe(1);
+
+    // 5. Future dispatch is blocked (0 SMTP calls)
+    const futureSend = await prisma.send.create({
+      data: {
+        campaignId: campaign.id,
+        contactId: contact.id,
+        email: contact.email,
+        subject: "Future",
+        html: "<p>Future</p>",
+        text: "Future",
+        messageId: `<dc-reen-fut-${Date.now()}@focusrealm.test>`,
+        status: "PENDING",
+        stepIndex: 1,
+        approvedAt: new Date(Date.now() - 60_000),
+        scheduledFor: new Date(Date.now() - 60_000),
+        templateId: t0.id,
+        mailboxId: mailbox.id,
+        sentByUserId: campaign.createdById,
+      },
+    });
+    let smtpCalls = 0;
+    setTransport({
+      async send() {
+        smtpCalls++;
+        return { accepted: [contact.email], rejected: [], response: "250 OK" };
+      },
+      async verify() {},
+    } as any);
+    const prevImap = env.IMAP_POLL_ENABLED;
+    (env as any).IMAP_POLL_ENABLED = true;
+    try {
+      const outcome = await sendOneDetailed({
+        id: campaign.id,
+        fromName: campaign.fromName,
+        fromEmail: campaign.fromEmail,
+        replyTo: null,
+        mailboxId: mailbox.id,
+        createdById: campaign.createdById,
+      });
+      expect(outcome).toBe("skipped");
+      expect(smtpCalls).toBe(0);
+      expect((await prisma.send.findUniqueOrThrow({ where: { id: futureSend.id } })).status).toBe("SKIPPED");
+    } finally {
+      (env as any).IMAP_POLL_ENABLED = prevImap;
+    }
+
+    // 6. Existing HARD_BOUNCE is NOT downgraded when resubmitting unsubscribe token
+    await prisma.suppressionEntry.update({ where: { email: contact.email }, data: { reason: "HARD_BOUNCE" } });
+    expect((await postUnsubscribe(publicApp, token)).status).toBe(200);
+    expect((await prisma.suppressionEntry.findUniqueOrThrow({ where: { email: contact.email } })).reason).toBe("HARD_BOUNCE");
+  });
 });
