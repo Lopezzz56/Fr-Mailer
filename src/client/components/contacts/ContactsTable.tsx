@@ -92,13 +92,26 @@ export function ContactsTable({ listId, listName, emptyAction }: { listId?: stri
     {
       key: "name",
       header: "Contact",
-      cell: (c) => (
-        <div className="min-w-0">
-          <p className="truncate font-medium">{contactName(c) || c.email}</p>
-          {contactName(c) && <p className="truncate text-xs text-ink-subtle">{c.email}</p>}
-          {c.company && <p className="truncate text-xs text-ink-muted sm:hidden">{c.company}</p>}
-        </div>
-      ),
+      cell: (c) => {
+        const linkedCount = c.person?.emailCount ?? c.linkedEmails?.length ?? 0;
+        return (
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <p className="truncate font-medium">{contactName(c) || c.email}</p>
+              {linkedCount > 1 && (
+                <span
+                  className="shrink-0 rounded border border-line bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-ink-muted"
+                  title={`${linkedCount} email addresses linked to this person`}
+                >
+                  +{linkedCount - 1} {linkedCount - 1 === 1 ? "email" : "emails"}
+                </span>
+              )}
+            </div>
+            {contactName(c) && <p className="truncate text-xs text-ink-subtle">{c.email}</p>}
+            {c.company && <p className="truncate text-xs text-ink-muted sm:hidden">{c.company}</p>}
+          </div>
+        );
+      },
       className: "max-w-[260px]",
     },
     {

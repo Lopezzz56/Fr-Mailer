@@ -162,6 +162,51 @@ export const ListMembersInputSchema = z.object({
 export const EmailVerificationStatusSchema = z.enum(["VALID", "INVALID", "RISKY", "UNKNOWN"]);
 export type EmailVerificationStatus = z.infer<typeof EmailVerificationStatusSchema>;
 
+export const PersonEmailTypeSchema = z.enum(["WORK", "PERSONAL", "ROLE", "OTHER"]);
+export type PersonEmailType = z.infer<typeof PersonEmailTypeSchema>;
+
+export const PersonEmailStatusSchema = z.enum(["ACTIVE", "BOUNCED", "INVALID", "UNVERIFIED"]);
+export type PersonEmailStatus = z.infer<typeof PersonEmailStatusSchema>;
+
+export interface PersonEmailAddressDto {
+  id: string;
+  email: string;
+  isPrimary: boolean;
+  type: PersonEmailType;
+  status: PersonEmailStatus;
+  verifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PersonSummaryDto {
+  id: string;
+  displayName: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  company: string | null;
+  title: string | null;
+  phone: string | null;
+  emailCount: number;
+  contactCount: number;
+}
+
+export interface PersonDetailDto extends PersonSummaryDto {
+  notes: string | null;
+  createdById: string | null;
+  createdAt: string;
+  updatedAt: string;
+  emailAddresses: PersonEmailAddressDto[];
+  contacts: Array<{
+    id: string;
+    email: string;
+    firstName: string | null;
+    lastName: string | null;
+    company: string | null;
+    title: string | null;
+  }>;
+}
+
 export interface ContactDto {
   id: string;
   email: string;
@@ -185,6 +230,9 @@ export interface ContactDto {
   updatedAt: string;
   lists: { id: string; name: string }[];
   suppression: { reason: SuppressionReason; createdAt: string } | null;
+  personId?: string | null;
+  person?: PersonSummaryDto | null;
+  linkedEmails?: PersonEmailAddressDto[];
 }
 
 export interface ContactListDto {
