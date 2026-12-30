@@ -15,6 +15,8 @@ import type {
   EnrichmentDto,
   MailboxStatusDto,
   OverviewDto,
+  PersonDetailDto,
+  PersonSummaryDto,
   SendDto,
   SuppressionDto,
   TemplateDto,
@@ -37,6 +39,8 @@ export const keys = {
   workQueue: ["workspace", "work-queue"] as const,
   contacts: (p: Record<string, unknown>) => ["contacts", p] as const,
   contact: (id: string) => ["contacts", "detail", id] as const,
+  persons: (p: Record<string, unknown>) => ["persons", p] as const,
+  person: (id: string) => ["persons", "detail", id] as const,
   contactFields: ["contacts", "fields"] as const,
   imports: ["contacts", "imports"] as const,
   lists: ["lists"] as const,
@@ -116,6 +120,21 @@ export const useContactVerificationSummary = (listId?: string) =>
 
 export const useContact = (id: string | null) =>
   useQuery({ queryKey: keys.contact(id ?? ""), queryFn: () => api.get<ContactDetail>(`/api/contacts/${id}`), enabled: Boolean(id) });
+
+export const usePersons = (p: { search: string; enabled?: boolean }) =>
+  useQuery({
+    queryKey: keys.persons({ search: p.search }),
+    queryFn: () => api.get<PersonSummaryDto[]>(`/api/persons${qs({ page: 1, pageSize: 10, search: p.search })}`),
+    enabled: p.enabled ?? true,
+    staleTime: 10_000,
+  });
+
+export const usePerson = (id: string | null) =>
+  useQuery({
+    queryKey: keys.person(id ?? ""),
+    queryFn: () => api.get<PersonDetailDto>(`/api/persons/${id}`),
+    enabled: Boolean(id),
+  });
 
 export const useContactFields = () =>
   useQuery({ queryKey: keys.contactFields, queryFn: () => api.get<{ name: string; count: number }[]>("/api/contacts/fields"), staleTime: 60_000 });
