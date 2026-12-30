@@ -168,6 +168,85 @@ export type PersonEmailType = z.infer<typeof PersonEmailTypeSchema>;
 export const PersonEmailStatusSchema = z.enum(["ACTIVE", "BOUNCED", "INVALID", "UNVERIFIED"]);
 export type PersonEmailStatus = z.infer<typeof PersonEmailStatusSchema>;
 
+export const PERSON_EMAIL_TYPES = ["WORK", "PERSONAL", "ROLE", "OTHER"] as const;
+export const PERSON_EMAIL_TYPE_LABELS: Record<PersonEmailType, string> = {
+  WORK: "Work",
+  PERSONAL: "Personal",
+  ROLE: "Role / shared inbox",
+  OTHER: "Other",
+};
+
+const normalizedPersonEmail = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .email("Enter a valid email address")
+  .max(320);
+
+export const CreatePersonSchema = z.object({
+  displayName: optionalText(200),
+  firstName: optionalText(100),
+  lastName: optionalText(100),
+  company: optionalText(200),
+  title: optionalText(150),
+  phone: optionalText(60),
+  notes: optionalText(2000),
+  primaryEmail: z
+    .object({
+      email: normalizedPersonEmail,
+      type: PersonEmailTypeSchema.default("WORK"),
+    })
+    .optional(),
+  contactId: IdSchema.optional(),
+});
+export type CreatePersonInput = z.infer<typeof CreatePersonSchema>;
+
+const optionalPatchText = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullable()
+    .transform((v) => (v ? v : null))
+    .optional();
+
+export const UpdatePersonSchema = z
+  .object({
+    displayName: optionalPatchText(200),
+    firstName: optionalPatchText(100),
+    lastName: optionalPatchText(100),
+    company: optionalPatchText(200),
+    title: optionalPatchText(150),
+    phone: optionalPatchText(60),
+    notes: optionalPatchText(2000),
+  })
+  .refine((data) => Object.values(data).some((v) => v !== undefined), {
+    message: "Provide at least one field to update",
+  });
+export type UpdatePersonInput = z.infer<typeof UpdatePersonSchema>;
+
+export const AddPersonEmailSchema = z.object({
+  email: normalizedPersonEmail,
+  type: PersonEmailTypeSchema.default("WORK"),
+  isPrimary: z.boolean().default(false),
+});
+export type AddPersonEmailInput = z.infer<typeof AddPersonEmailSchema>;
+
+export const UpdatePersonEmailSchema = z.object({
+  type: PersonEmailTypeSchema,
+});
+export type UpdatePersonEmailInput = z.infer<typeof UpdatePersonEmailSchema>;
+
+export const LinkContactToPersonSchema = z.object({
+  contactId: IdSchema,
+});
+export type LinkContactToPersonInput = z.infer<typeof LinkContactToPersonSchema>;
+
+export const UnlinkContactFromPersonSchema = z.object({
+  contactId: IdSchema,
+});
+export type UnlinkContactFromPersonInput = z.infer<typeof UnlinkContactFromPersonSchema>;
+
 export interface PersonEmailAddressDto {
   id: string;
   email: string;

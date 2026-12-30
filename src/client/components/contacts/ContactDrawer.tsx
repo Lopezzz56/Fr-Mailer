@@ -1,5 +1,5 @@
 // Contact detail: edit, lists, researched details, campaign history
-import { useEffect, useState } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { Link } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { api, errorMessage } from "../../lib/api";
@@ -15,7 +15,16 @@ import { Drawer } from "../ui/Overlay";
 import { PageLoader } from "../ui/Spinner";
 import { useToast } from "../ui/Toast";
 import { EnrichmentSection } from "./EnrichmentSection";
+import { PersonSection } from "./PersonSection";
 import { AddToListDialog } from "./ContactDialogs";
+import {
+  acceptContactEditSnapshot,
+  buildContactEditSnapshot,
+  isContactEditDirty,
+  isContactEditSnapshotCurrent,
+  refreshContactEditState,
+  type ContactEditState,
+} from "./contact-edit-state";
 import {
   ContactInputSchema,
   CONTACT_PERSONAS,
@@ -40,33 +49,48 @@ export function ContactDrawer({ contactId, onClose }: { contactId: string; onClo
   const { can } = useAuth();
   const toast = useToast();
   const invalidate = useInvalidate();
-  const [form, setForm] = useState<Form | null>(null);
-  const [custom, setCustom] = useState<Record<string, string>>({});
+  const [editState, setEditState] = useState<ContactEditState>({ form: null, custom: {}, saved: null });
+  const form = editState.form;
+  const custom = editState.custom;
+  const setForm: Dispatch<SetStateAction<Form | null>> = (action) =>
+    setEditState((current) => ({
+      ...current,
+      form: typeof action === "function" ? action(current.form) : action,
+    }));
+  const setCustom: Dispatch<SetStateAction<Record<string, string>>> = (action) =>
+    setEditState((current) => ({
+      ...current,
+      custom: typeof action === "function" ? action(current.custom) : action,
+    }));
   const [error, setError] = useState<string | null>(null);
   const [addingToList, setAddingToList] = useState(false);
   const c = contact.data?.data;
 
   useEffect(() => {
-    if (c) {
-      setForm({
-        email: c.email,
-        firstName: c.firstName ?? "",
-        lastName: c.lastName ?? "",
-        company: c.company ?? "",
-        title: c.title ?? "",
-        phone: c.phone ?? "",
-        hotelSegment: c.hotelSegment ?? "",
-        contactPersona: c.contactPersona ?? "",
-      });
-      setCustom(c.customFields);
-    }
+    if (c) setEditState((current) => refreshContactEditState(current, buildContactEditSnapshot(c)));
   }, [c]);
 
   const save = useMutation({
     mutationFn: (body: unknown) => api.patch(`/api/contacts/${contactId}`, body),
     onSuccess: async () => {
-      await invalidate("contacts", "lists");
-      toast.success("Contact saved");
+      try {
+        await invalidate("contacts", "lists");
+        const refreshed = await contact.refetch();
+        if (refreshed.isError) {
+          setError(errorMessage(refreshed.error));
+          return;
+        }
+        if (!refreshed.data?.data) {
+          setError("Contact refresh returned no data.");
+          return;
+        }
+        const snapshot = buildContactEditSnapshot(refreshed.data.data);
+        setEditState(acceptContactEditSnapshot(snapshot));
+        setError(null);
+        toast.success("Contact saved");
+      } catch (err) {
+        setError(errorMessage(err));
+      }
     },
     onError: (err) => setError(errorMessage(err)),
   });
@@ -102,19 +126,12 @@ export function ContactDrawer({ contactId, onClose }: { contactId: string; onClo
   });
 
   const editable = can("contacts.manage");
-  const initialCompare = c
-    ? JSON.stringify({
-        email: c.email,
-        firstName: c.firstName ?? "",
-        lastName: c.lastName ?? "",
-        company: c.company ?? "",
-        title: c.title ?? "",
-        phone: c.phone ?? "",
-        hotelSegment: c.hotelSegment ?? "",
-        contactPersona: c.contactPersona ?? "",
-      })
-    : "";
-  const dirty = Boolean(c && form && (JSON.stringify(form) !== initialCompare || JSON.stringify(custom) !== JSON.stringify(c.customFields)));
+  const currentSnapshot = c ? buildContactEditSnapshot(c) : null;
+  const dirty = Boolean(
+    currentSnapshot &&
+      (isContactEditDirty(form, custom, editState.saved, contactId) ||
+        !isContactEditSnapshotCurrent(editState.saved, currentSnapshot))
+  );
 
   const submit = () => {
     const parsed = ContactInputSchema.safeParse({
@@ -300,63 +317,12 @@ export function ContactDrawer({ contactId, onClose }: { contactId: string; onClo
               <p className="text-xs text-ink-faint">Added {formatDate(c.importedAt)} via {c.source ?? "manual entry"} · updated {formatDate(c.updatedAt)}</p>
             </section>
 
-            {c.person && (
-              <section className="space-y-3 rounded-lg border border-line bg-surface-muted/30 p-3.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h3 className="text-[13px] font-semibold">Person &amp; Linked Emails</h3>
-                    <p className="truncate text-xs text-ink-subtle">
-                      {c.person.displayName || [c.person.firstName, c.person.lastName].filter(Boolean).join(" ") || "Unnamed person"}
-                      {c.person.company ? ` · ${c.person.company}` : ""}
-                      {c.person.title ? ` (${c.person.title})` : ""}
-                    </p>
-                  </div>
-                  <span className="shrink-0 text-[11px] font-medium text-ink-muted">
-                    {c.person.emailCount} {c.person.emailCount === 1 ? "email" : "emails"}
-                  </span>
-                </div>
-                <p className="text-[11px] text-ink-faint">
-                  Address statuses below are stored on the person record and are separate from the contact&apos;s latest email verification check above.
-                </p>
-                {c.linkedEmails && c.linkedEmails.length > 0 && (
-                  <ul className="space-y-1.5">
-                    {c.linkedEmails.map((em) => {
-                      const isCurrent = em.email.toLowerCase() === c.email.toLowerCase();
-                      return (
-                        <li
-                          key={em.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs"
-                        >
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="truncate font-medium text-ink">{em.email}</span>
-                            {isCurrent && (
-                              <span className="text-[10px] font-medium text-ink-faint">(current)</span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1">
-                            {em.isPrimary && <Badge tone="brand">Primary</Badge>}
-                            <span className="rounded border border-line bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                              {em.type}
-                            </span>
-                            <Badge
-                              tone={
-                                em.status === "ACTIVE"
-                                  ? "success"
-                                  : em.status === "INVALID" || em.status === "BOUNCED"
-                                  ? "danger"
-                                  : "neutral"
-                              }
-                            >
-                              {em.status}
-                            </Badge>
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </section>
-            )}
+            <PersonSection
+              contact={c}
+              editable={editable}
+              contactDirty={dirty}
+              contactSaving={save.isPending}
+            />
 
             <section>
               <div className="mb-2 flex items-center justify-between">
