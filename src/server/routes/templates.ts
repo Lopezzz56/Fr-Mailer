@@ -18,6 +18,25 @@ import { env } from "../config.js";
 import { draftWithGemini, generateBotDraft, writerContext, writerFields } from "../services/template-ai.js";
 import { deleteTemplateAttachmentObject, storedAttachments, uploadTemplateAttachment } from "../services/template-storage.js";
 import { assertTemplateAccessible, visibleTemplatesWhere } from "../lib/resource-visibility.js";
+import { assertEditableStatus, lockCampaignForUpdate } from "../services/campaign-service.js";
+import { checkCampaignAccess } from "./campaigns.js";
+
+async function assertCampaignTemplateAttachable(
+  tx: Prisma.TransactionClient,
+  campaignId: string,
+  user: NonNullable<Express.Request["user"]>
+) {
+  const locked = await lockCampaignForUpdate(tx, campaignId);
+  const campaign = await tx.campaign.findUnique({
+    where: { id: campaignId },
+    select: { createdById: true, collaborators: { select: { userId: true, role: true } } },
+  });
+  if (!campaign) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
+  if (!checkCampaignAccess(campaign, user, "EDIT")) {
+    throw AppError.forbidden("PERMISSION_DENIED", "You do not have permission to edit that campaign.");
+  }
+  assertEditableStatus(locked.status, user);
+}
 
 const router = Router();
 const withCount = { _count: { select: { campaigns: true } } } as const;
@@ -301,6 +320,9 @@ router.post(
     const { campaignId, ...templateData } = input;
     const name = await findUniqueTemplateName(input.name);
     const template = await prisma.$transaction(async (tx) => {
+      if (campaignId) {
+        await assertCampaignTemplateAttachable(tx, campaignId, user);
+      }
       const created = await tx.template.create({
         data: {
           ...templateData,
@@ -357,22 +379,28 @@ router.patch(
     if (updateData.name && updateData.name.trim() !== existing.name) {
       name = await findUniqueTemplateName(updateData.name, id);
     }
-    const template = await prisma.template.update({
-      where: { id },
-      data: {
-        ...updateData,
-        name,
-        ...(contentChanged ? { version: { increment: 1 } } : {}),
-      },
-      include: templateInclude,
-    });
-    if (campaignId) {
-      await prisma.campaignTemplate.upsert({
-        where: { campaignId_templateId: { campaignId, templateId: id } },
-        create: { campaignId, templateId: id, isFallback: false, priority: 99 },
-        update: {},
+    const template = await prisma.$transaction(async (tx) => {
+      if (campaignId) {
+        await assertCampaignTemplateAttachable(tx, campaignId, user);
+      }
+      const updated = await tx.template.update({
+        where: { id },
+        data: {
+          ...updateData,
+          name,
+          ...(contentChanged ? { version: { increment: 1 } } : {}),
+        },
+        include: templateInclude,
       });
-    }
+      if (campaignId) {
+        await tx.campaignTemplate.upsert({
+          where: { campaignId_templateId: { campaignId, templateId: id } },
+          create: { campaignId, templateId: id, isFallback: false, priority: 99 },
+          update: {},
+        });
+      }
+      return updated;
+    });
     await audit(req, { action: "template.update", entityType: "Template", entityId: id, metadata: { name: template.name, version: template.version } });
     ok(res, toTemplateDto(template));
   })

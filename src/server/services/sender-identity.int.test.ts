@@ -510,12 +510,24 @@ describe("Phase A — Sender Identity Enforcement (PostgreSQL Integration)", () 
       },
     });
 
-    // Founder can edit during PENDING_APPROVAL without silently approving
-    const editable = await assertEditable(campaign.id, { role: "FOUNDER" });
-    expect(editable.status).toBe("PENDING_APPROVAL");
+    // PENDING_APPROVAL campaigns must be withdrawn before editing or reassigning (even for Founder)
+    await expect(assertEditable(campaign.id, { role: "FOUNDER" })).rejects.toThrow(/Withdraw the approval request/i);
     await expect(assertEditable(campaign.id, { role: "EMPLOYEE" })).rejects.toThrow(/Withdraw the approval request/i);
+    await expect(
+      reassignCampaign(
+        { user: founder, ip: "127.0.0.1", get: () => "vitest" } as any,
+        campaign.id,
+        {
+          ownerUserId: founder.id,
+          mailboxId: sharedMailbox.id,
+          fromName: founder.name,
+          reason: "Blocked while pending approval",
+        }
+      )
+    ).rejects.toThrow(/Only draft campaigns can be reassigned/i);
 
-    // Founder can reassign ownership to founder with Founder's own identity and audit log
+    // After withdrawing back to DRAFT, Founder can reassign ownership with Founder's own identity and audit log
+    await prisma.campaign.update({ where: { id: campaign.id }, data: { status: "DRAFT" } });
     await reassignCampaign(
       { user: founder, ip: "127.0.0.1", get: () => "vitest" } as any,
       campaign.id,
@@ -529,6 +541,6 @@ describe("Phase A — Sender Identity Enforcement (PostgreSQL Integration)", () 
     const updated = await prisma.campaign.findUniqueOrThrow({ where: { id: campaign.id } });
     expect(updated.createdById).toBe(founder.id);
     expect(updated.fromName).toBe(founder.name);
-    expect(updated.status).toBe("PENDING_APPROVAL"); // Never silently approved
+    expect(updated.status).toBe("DRAFT"); // Never silently approved
   });
 });

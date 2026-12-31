@@ -15,6 +15,7 @@ import { Callout } from "../ui/Feedback";
 import { SelectField } from "../ui/Field";
 import { EmailPreview } from "../email/EmailPreview";
 import { RecipientScreeningPanel } from "./RecipientScreeningPanel";
+import { ReviewAudienceAndTemplatesPanel } from "./ReviewAudienceAndTemplatesPanel";
 
 function formatAllowedDays(days?: number[]): string | null {
   if (!days?.length) return null;
@@ -120,6 +121,11 @@ export function ReviewPanel({
             {campaignName && <h2 className="text-base font-semibold text-ink">{campaignName}</h2>}
             <p className="mt-0.5 text-xs text-ink-subtle">
               Review sender, schedule, complete email sequence, and recipients before approving.
+              {review.submissionVersion ? (
+                <span className="ml-2 inline-flex items-center rounded bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                  Snapshot v{review.submissionVersion}
+                </span>
+              ) : null}
             </p>
           </div>
           <div className="text-right">
@@ -334,7 +340,10 @@ export function ReviewPanel({
         </details>
       )}
 
-      {/* D. Simplified recipient screening table */}
+      {/* D. Submitted audience & personalization validation */}
+      {campaignId && <ReviewAudienceAndTemplatesPanel campaignId={campaignId} />}
+
+      {/* E. Simplified recipient screening table */}
       {campaignId && <RecipientScreeningPanel campaignId={campaignId} />}
     </div>
   );

@@ -259,6 +259,10 @@ router.post(
           select: { id: true },
         });
         if (found.length !== listIds.length) throw AppError.notFound("LIST_NOT_FOUND", "One or more selected lists no longer exist.");
+        // Canonical lock order: acquire FOR UPDATE on parent contact_lists rows before nested membership writes
+        for (const contactListId of [...listIds].sort()) {
+          await tx.$queryRaw`SELECT "id" FROM "contact_lists" WHERE "id" = ${contactListId} FOR UPDATE`;
+        }
       }
 
       const ids: string[] = [];
@@ -325,13 +329,17 @@ router.post(
     if (existing) {
       // If contact already exists, link to the target list(s) without failing with duplicate error
       if (listIds.length > 0) {
-        for (const contactListId of listIds) {
-          await prisma.listMembership.upsert({
-            where: { contactId_contactListId: { contactId: existing.id, contactListId } },
-            create: { contactId: existing.id, contactListId },
-            update: {},
-          });
-        }
+        const sortedListIds = [...listIds].sort();
+        await prisma.$transaction(async (tx) => {
+          for (const contactListId of sortedListIds) {
+            await tx.$queryRaw`SELECT "id" FROM "contact_lists" WHERE "id" = ${contactListId} FOR UPDATE`;
+            await tx.listMembership.upsert({
+              where: { contactId_contactListId: { contactId: existing.id, contactListId } },
+              create: { contactId: existing.id, contactListId },
+              update: {},
+            });
+          }
+        });
         await Promise.all(listIds.map((contactListId) => rescreenCampaignsForList(contactListId)));
       }
       const updated = await prisma.contact.findUnique({ where: { id: existing.id }, include: contactInclude });
@@ -339,13 +347,20 @@ router.post(
       return;
     }
 
-    const contact = await prisma.contact.create({
-      data: {
-        ...input,
-        source: "manual",
-        memberships: { create: listIds.map((contactListId) => ({ contactListId })) },
-      },
-      include: contactInclude,
+    const contact = await prisma.$transaction(async (tx) => {
+      if (listIds.length > 0) {
+        for (const contactListId of [...listIds].sort()) {
+          await tx.$queryRaw`SELECT "id" FROM "contact_lists" WHERE "id" = ${contactListId} FOR UPDATE`;
+        }
+      }
+      return tx.contact.create({
+        data: {
+          ...input,
+          source: "manual",
+          memberships: { create: listIds.map((contactListId) => ({ contactListId })) },
+        },
+        include: contactInclude,
+      });
     });
     enqueueContactVerification([contact]);
     if (listIds.length > 0) {

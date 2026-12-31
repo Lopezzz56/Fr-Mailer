@@ -84,9 +84,11 @@ async function seed() {
 }
 
 async function approveAndStart(f: Awaited<ReturnType<typeof seed>>) {
-  await requestApproval(f.employeeReq, f.campaign.id);
-  const review = await reviewCampaign(f.campaign.id);
-  await approveCampaign(f.founderReq, f.campaign.id, { contentHash: review.contentHash, ready: review.ready });
+  const submitted = await requestApproval(f.employeeReq, f.campaign.id);
+  await approveCampaign(f.founderReq, f.campaign.id, {
+    snapshotId: submitted.snapshot.id,
+    snapshotHash: submitted.snapshot.snapshotHash!,
+  });
   await startCampaign(f.founderReq, f.campaign.id);
 }
 
@@ -121,17 +123,22 @@ describe("review & approval", () => {
 
   it("rejects an approval based on a stale review", async () => {
     const f = await seed();
-    await requestApproval(f.employeeReq, f.campaign.id);
-    const review = await reviewCampaign(f.campaign.id);
-    await prisma.template.update({ where: { id: f.template.id }, data: { subject: "Changed {{firstName}} {{company}}" } });
-    await expect(approveCampaign(f.founderReq, f.campaign.id, { contentHash: review.contentHash, ready: review.ready })).rejects.toThrow(/changed since you reviewed/);
+    const submitted = await requestApproval(f.employeeReq, f.campaign.id);
+    await expect(
+      approveCampaign(f.founderReq, f.campaign.id, {
+        snapshotId: submitted.snapshot.id,
+        snapshotHash: "stale-hash",
+      })
+    ).rejects.toThrow(/snapshot/i);
   });
 
   it("freezes rendered content (escaped, with footer) so later template edits change nothing", async () => {
     const f = await seed();
-    await requestApproval(f.employeeReq, f.campaign.id);
-    const review = await reviewCampaign(f.campaign.id);
-    await approveCampaign(f.founderReq, f.campaign.id, { contentHash: review.contentHash, ready: review.ready });
+    const submitted = await requestApproval(f.employeeReq, f.campaign.id);
+    await approveCampaign(f.founderReq, f.campaign.id, {
+      snapshotId: submitted.snapshot.id,
+      snapshotHash: submitted.snapshot.snapshotHash!,
+    });
 
     const sends = await prisma.send.findMany({ where: { campaignId: f.campaign.id }, orderBy: { email: "asc" } });
     expect(sends.map((s) => [s.email, s.status])).toEqual([

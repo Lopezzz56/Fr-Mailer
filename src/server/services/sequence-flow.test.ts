@@ -16,6 +16,7 @@ describe("Follow-up Sequence End-to-End Workflow & Safeguards", () => {
       typeof arg === "function" ? arg(prisma) : Promise.all(arg)
     );
     vi.spyOn(prisma, "$executeRaw").mockResolvedValue(1 as any);
+    vi.spyOn(prisma, "$queryRaw").mockResolvedValue([] as any);
 
     // 1. Setup mock campaign with Approval Required mode and 2 sequence steps
     (vi.spyOn(prisma.campaign, "findUnique") as any).mockImplementation(async () => {

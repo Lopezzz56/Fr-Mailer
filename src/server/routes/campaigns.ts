@@ -12,7 +12,9 @@ import { campaignInclude, campaignSummaryInclude, toCampaignDetail, toCampaignSu
 import {
   approveCampaign,
   assertEditable,
+  assertEditableStatus,
   cancelCampaign,
+  lockCampaignForUpdate,
   pauseCampaign,
   reassignCampaign,
   requestApproval,
@@ -34,6 +36,7 @@ import { getPersonalMailboxStatus } from "../services/personal-mailbox.js";
 import { resolveAndValidateCampaignSender } from "../services/sender-identity.js";
 import { getCampaignAnalytics, recordSendOutcome } from "../services/analytics-service.js";
 import { listCampaignRecipients } from "../services/campaign-recipients.js";
+import { getCampaignReviewAudience, getCampaignReviewTemplates } from "../services/campaign-review-service.js";
 import {
   detectCampaignAssignmentMode,
   resolveCampaignTemplateForStep,
@@ -677,7 +680,9 @@ router.patch(
       }
     }
 
-    await prisma.$transaction(async (tx) => {
+    const statusDuringEdit = await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
       const { templates, rules, sequenceSteps, approveReplyTo: _approveReplyTo, ...baseData } = input;
       if (resolvedSenderUpdate) {
         baseData.mailboxId = resolvedSenderUpdate.mailboxId;
@@ -756,15 +761,16 @@ router.patch(
           });
         }
       }
+      return locked.status;
     });
 
     await audit(req, {
-      action: current.status === "PENDING_APPROVAL" ? "campaign.review_edit" : "campaign.update",
+      action: statusDuringEdit === "PENDING_APPROVAL" ? "campaign.review_edit" : "campaign.update",
       entityType: "Campaign",
       entityId: id,
       metadata: {
         fields: Object.keys(input),
-        statusDuringEdit: current.status,
+        statusDuringEdit,
       },
     });
     // Stage 1: Re-screen immediately when ContactList or campaign purpose changes
@@ -864,6 +870,8 @@ router.post(
     assertTemplateAccessible(template, req.user!);
 
     await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
       if (input.isFallback) {
         await tx.campaignTemplate.updateMany({ where: { campaignId: id }, data: { isFallback: false } });
       }
@@ -891,6 +899,8 @@ router.delete(
       throw AppError.badRequest("LAST_TEMPLATE", "A campaign must have at least one template.");
     }
     await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
       await tx.campaignRule.deleteMany({ where: { campaignId: id, templateId } });
       await tx.campaignRecipientOverride.deleteMany({ where: { campaignId: id, templateId } });
       await tx.campaignTemplate.deleteMany({ where: { campaignId: id, templateId } });
@@ -920,21 +930,27 @@ router.post(
     const template = await prisma.template.findUnique({ where: { id: input.templateId } });
     assertTemplateAccessible(template, req.user!);
 
-    const rule = await prisma.campaignRule.create({
-      data: {
-        campaignId: id,
-        templateId: input.templateId,
-        priority: input.priority,
-        hotelSegment: input.hotelSegment || null,
-        contactPersona: input.contactPersona || null,
-        requiresVerified: input.requiresVerified,
-        minConfidence: input.minConfidence,
-        city: input.city || null,
-        description: input.description,
-      },
-      include: { template: { select: { id: true, name: true } } },
+    const rule = await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
+      const created = await tx.campaignRule.create({
+        data: {
+          campaignId: id,
+          templateId: input.templateId,
+          priority: input.priority,
+          hotelSegment: input.hotelSegment || null,
+          contactPersona: input.contactPersona || null,
+          requiresVerified: input.requiresVerified,
+          minConfidence: input.minConfidence,
+          city: input.city || null,
+          description: input.description,
+        },
+        include: { template: { select: { id: true, name: true } } },
+      });
+      await audit(req, { action: "campaign.rule_create", entityType: "CampaignRule", entityId: created.id, metadata: { priority: created.priority, template: template.name } }, tx);
+      return created;
     });
-    await audit(req, { action: "campaign.rule_create", entityType: "CampaignRule", entityId: rule.id, metadata: { priority: rule.priority, template: template.name } });
+    void rule;
     ok(res, await loadDetail(id, req.user!, "VIEW"), 201);
   })
 );
@@ -952,11 +968,15 @@ router.put(
       const template = await prisma.template.findUnique({ where: { id: input.templateId } });
       assertTemplateAccessible(template, req.user!);
     }
-    await prisma.campaignRule.update({
-      where: { id: ruleId, campaignId: id },
-      data: input,
+    await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
+      await tx.campaignRule.update({
+        where: { id: ruleId, campaignId: id },
+        data: input,
+      });
+      await audit(req, { action: "campaign.rule_update", entityType: "CampaignRule", entityId: ruleId }, tx);
     });
-    await audit(req, { action: "campaign.rule_update", entityType: "CampaignRule", entityId: ruleId });
     ok(res, await loadDetail(id, req.user!, "VIEW"));
   })
 );
@@ -969,8 +989,12 @@ router.delete(
     const ruleId = IdSchema.parse(req.params.ruleId);
     await loadDetail(id, req.user!, "EDIT");
     await assertEditable(id, req.user);
-    await prisma.campaignRule.delete({ where: { id: ruleId, campaignId: id } });
-    await audit(req, { action: "campaign.rule_delete", entityType: "CampaignRule", entityId: ruleId });
+    await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
+      await tx.campaignRule.delete({ where: { id: ruleId, campaignId: id } });
+      await audit(req, { action: "campaign.rule_delete", entityType: "CampaignRule", entityId: ruleId }, tx);
+    });
     ok(res, await loadDetail(id, req.user!, "VIEW"));
   })
 );
@@ -1010,7 +1034,6 @@ router.post(
   asyncHandler(async (req, res) => {
     const id = IdSchema.parse(req.params.id);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id, req.user);
     const input = CampaignRecipientOverrideInputSchema.parse(req.body);
 
     const campaign = await prisma.campaign.findUnique({ where: { id } });
@@ -1032,32 +1055,40 @@ router.post(
     const customBodyText = input.customBodyText || (input.customBodyHtml ? htmlToText(input.customBodyHtml) : null);
     const isCustom = input.isCustom ?? Boolean(input.customSubject && input.customBodyHtml);
 
-    const override = await prisma.campaignRecipientOverride.upsert({
-      where: { campaignId_contactId: { campaignId: id, contactId: input.contactId } },
-      create: {
-        campaignId: id,
-        contactId: input.contactId,
-        templateId: targetTemplateId,
-        reason: input.reason,
-        customSubject: input.customSubject,
-        customBodyHtml: input.customBodyHtml,
-        customBodyText,
-        isCustom,
-      },
-      update: {
-        templateId: targetTemplateId,
-        reason: input.reason,
-        customSubject: input.customSubject,
-        customBodyHtml: input.customBodyHtml,
-        customBodyText,
-        isCustom,
-      },
-    });
-    await audit(req, {
-      action: "campaign.override_set",
-      entityType: "CampaignRecipientOverride",
-      entityId: override.id,
-      metadata: { contact: contact.email, template: template.name, isCustom },
+    await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
+      const override = await tx.campaignRecipientOverride.upsert({
+        where: { campaignId_contactId: { campaignId: id, contactId: input.contactId } },
+        create: {
+          campaignId: id,
+          contactId: input.contactId,
+          templateId: targetTemplateId,
+          reason: input.reason,
+          customSubject: input.customSubject,
+          customBodyHtml: input.customBodyHtml,
+          customBodyText,
+          isCustom,
+        },
+        update: {
+          templateId: targetTemplateId,
+          reason: input.reason,
+          customSubject: input.customSubject,
+          customBodyHtml: input.customBodyHtml,
+          customBodyText,
+          isCustom,
+        },
+      });
+      await audit(
+        req,
+        {
+          action: "campaign.override_set",
+          entityType: "CampaignRecipientOverride",
+          entityId: override.id,
+          metadata: { contact: contact.email, template: template.name, isCustom },
+        },
+        tx
+      );
     });
     ok(res, await loadDetail(id, req.user!, "VIEW"));
   })
@@ -1246,9 +1277,12 @@ router.delete(
     const id = IdSchema.parse(req.params.id);
     const contactId = IdSchema.parse(req.params.contactId);
     await loadDetail(id, req.user!, "EDIT");
-    await assertEditable(id, req.user);
-    await prisma.campaignRecipientOverride.deleteMany({ where: { campaignId: id, contactId } });
-    await audit(req, { action: "campaign.override_remove", entityType: "Campaign", entityId: id, metadata: { contactId } });
+    await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      assertEditableStatus(locked.status, req.user);
+      await tx.campaignRecipientOverride.deleteMany({ where: { campaignId: id, contactId } });
+      await audit(req, { action: "campaign.override_remove", entityType: "Campaign", entityId: id, metadata: { contactId } }, tx);
+    });
     ok(res, await loadDetail(id, req.user!, "VIEW"));
   })
 );
@@ -1358,6 +1392,30 @@ router.get(
     const id = IdSchema.parse(req.params.id);
     await loadDetail(id, req.user!, "VIEW");
     ok(res, await reviewCampaign(id));
+  })
+);
+
+router.get(
+  "/:id/review-audience",
+  asyncHandler(async (req, res) => {
+    const id = IdSchema.parse(req.params.id);
+    await loadDetail(id, req.user!, "VIEW");
+    const { page, pageSize } = PaginationQuerySchema.parse(req.query);
+    const search = searchParam(req.query.search);
+    const filter = z
+      .enum(["all", "ready", "fallback", "missing", "suppressed"])
+      .default("all")
+      .parse(req.query.filter);
+    ok(res, await getCampaignReviewAudience(id, { page, pageSize, search, filter }));
+  })
+);
+
+router.get(
+  "/:id/review-templates",
+  asyncHandler(async (req, res) => {
+    const id = IdSchema.parse(req.params.id);
+    await loadDetail(id, req.user!, "VIEW");
+    ok(res, await getCampaignReviewTemplates(id));
   })
 );
 
@@ -1849,6 +1907,10 @@ router.put(
     }
 
     await prisma.$transaction(async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      if (locked.status !== "DRAFT" && locked.status !== "PAUSED" && locked.status !== "SENDING") {
+        throw AppError.conflict("INVALID_STATUS", "Sequence configuration can only be modified for active, paused, or draft campaigns.");
+      }
       if (automationMode) {
         await tx.campaign.update({ where: { id }, data: { automationMode } });
       }

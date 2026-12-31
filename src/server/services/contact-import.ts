@@ -708,6 +708,7 @@ export async function runImport(args: {
       }
 
       if (list && emails.length) {
+        await tx.$queryRaw`SELECT "id" FROM "contact_lists" WHERE "id" = ${list.id} FOR UPDATE`;
         const ids: string[] = [];
         for (let i = 0; i < emails.length; i += 1000) {
           const rows = await tx.contact.findMany({ where: { email: { in: emails.slice(i, i + 1000) } }, select: { id: true } });

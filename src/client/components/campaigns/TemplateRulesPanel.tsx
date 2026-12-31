@@ -31,16 +31,51 @@ import { Badge } from "../ui/Badge";
 import { Dialog, ConfirmDialog } from "../ui/Overlay";
 import { TextField, SelectField, Checkbox } from "../ui/Field";
 import { Callout } from "../ui/Feedback";
+import { EmailPreview } from "../email/EmailPreview";
+
+interface ReviewTemplateItem {
+  id: string;
+  name: string;
+  version: number;
+  scope: string;
+  role: string;
+  subject: string;
+  bodyHtml: string;
+  bodyText: string | null;
+  placeholders: Array<{ name: string; fallback?: string; required: boolean }>;
+  validationErrors: string[];
+  samplePreview?: {
+    recipientEmail: string;
+    subject: string;
+    html: string;
+    text: string;
+    missingFields: string[];
+  };
+}
 
 interface TemplateRulesPanelProps {
   campaign: CampaignDetail;
   readOnly?: boolean;
+  fromLine?: string;
 }
 
-export function TemplateRulesPanel({ campaign, readOnly = false }: TemplateRulesPanelProps) {
+export function TemplateRulesPanel({ campaign, readOnly = false, fromLine }: TemplateRulesPanelProps) {
   const toast = useToast();
   const invalidate = useInvalidate();
   const workspaceTemplates = useTemplates();
+  const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
+
+  const reviewTemplatesQuery = useQuery({
+    queryKey: ["campaign-review-templates", campaign.id],
+    queryFn: () =>
+      api.get<{ campaignId: string; templates: ReviewTemplateItem[] }>(
+        `/api/campaigns/${campaign.id}/review-templates`
+      ),
+    staleTime: 20_000,
+  });
+  const inspectTemplates = reviewTemplatesQuery.data?.data.templates ?? [];
+  const effectiveFromLine =
+    fromLine ?? `${campaign.fromName} <${campaign.fromEmail ?? "mailbox not configured"}>`;
 
   // Queries for campaign rules, templates, and overrides
   const templatesQuery = useQuery({
@@ -272,6 +307,90 @@ export function TemplateRulesPanel({ campaign, readOnly = false }: TemplateRules
           This campaign has been approved or started. Targeting rules and template assignments are immutable to ensure reproducibility.
         </Callout>
       )}
+
+      {/* 0. Submitted & Sequence Template Inspection (moved from Review tab) */}
+      <Panel
+        title="Submitted templates"
+        description="Inspect every template attached to this campaign, including follow-ups and personal-scope templates."
+        flush
+      >
+        {reviewTemplatesQuery.isError ? (
+          <div className="p-5">
+            <Callout tone="danger" title="Could not load submitted templates">
+              <p className="text-xs">{errorMessage(reviewTemplatesQuery.error)}</p>
+              <div className="mt-2">
+                <Button size="sm" variant="secondary" onClick={() => reviewTemplatesQuery.refetch()}>
+                  Retry
+                </Button>
+              </div>
+            </Callout>
+          </div>
+        ) : reviewTemplatesQuery.isPending ? (
+          <div className="p-5 text-xs text-ink-subtle">Loading submitted templates…</div>
+        ) : inspectTemplates.length === 0 ? (
+          <div className="p-5 text-xs text-ink-faint">No templates attached to this campaign.</div>
+        ) : (
+          <ul className="divide-y divide-line">
+            {inspectTemplates.map((tpl) => {
+              const expanded = expandedTemplateId === tpl.id;
+              return (
+                <li key={tpl.id} className="px-5 py-3.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-ink">{tpl.name}</span>
+                        <span className="text-ink-faint">v{tpl.version}</span>
+                        <Badge tone="neutral">{tpl.role}</Badge>
+                        {tpl.validationErrors.length > 0 && (
+                          <Badge tone="danger">{tpl.validationErrors.length} error(s)</Badge>
+                        )}
+                      </div>
+                      <p className="mt-0.5 truncate text-ink-subtle">Subject: {tpl.subject}</p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setExpandedTemplateId(expanded ? null : tpl.id)}
+                    >
+                      {expanded ? "Hide preview" : "Inspect"}
+                    </Button>
+                  </div>
+
+                  {expanded && (
+                    <div className="mt-3 space-y-3">
+                      {tpl.validationErrors.length > 0 && (
+                        <Callout tone="danger" title="Template validation errors">
+                          {tpl.validationErrors.join(" ")}
+                        </Callout>
+                      )}
+                      {tpl.placeholders.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-ink-subtle">Placeholders:</span>
+                          {tpl.placeholders.map((ph) => (
+                            <span
+                              key={ph.name}
+                              className="rounded border border-line bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] text-ink"
+                            >
+                              {`{{${ph.name}${ph.fallback ? `|${ph.fallback}` : ""}}}`}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <EmailPreview
+                        from={effectiveFromLine}
+                        to={tpl.samplePreview?.recipientEmail ?? "sample@recipient.com"}
+                        subject={tpl.samplePreview?.subject ?? tpl.subject}
+                        html={tpl.samplePreview?.html ?? tpl.bodyHtml}
+                        text={tpl.samplePreview?.text ?? tpl.bodyText ?? ""}
+                      />
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Panel>
 
       {/* 1. Eligible Templates Section */}
       <Panel

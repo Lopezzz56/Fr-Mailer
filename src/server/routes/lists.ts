@@ -79,9 +79,12 @@ router.post(
     const { contactIds } = ListMembersInputSchema.parse(req.body);
     const list = await prisma.contactList.findUnique({ where: { id } });
     assertListAccessible(list, req.user!);
-    const { count } = await prisma.listMembership.createMany({
-      data: contactIds.map((contactId) => ({ contactId, contactListId: id })),
-      skipDuplicates: true,
+    const { count } = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "contact_lists" WHERE "id" = ${id} FOR UPDATE`;
+      return tx.listMembership.createMany({
+        data: contactIds.map((contactId) => ({ contactId, contactListId: id })),
+        skipDuplicates: true,
+      });
     });
     const addedContacts = await prisma.contact.findMany({
       where: { id: { in: contactIds } },
@@ -104,7 +107,10 @@ router.post(
     const { contactIds } = ListMembersInputSchema.parse(req.body);
     const list = await prisma.contactList.findUnique({ where: { id } });
     assertListAccessible(list, req.user!);
-    const { count } = await prisma.listMembership.deleteMany({ where: { contactListId: id, contactId: { in: contactIds } } });
+    const { count } = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "contact_lists" WHERE "id" = ${id} FOR UPDATE`;
+      return tx.listMembership.deleteMany({ where: { contactListId: id, contactId: { in: contactIds } } });
+    });
     if (count > 0) {
       await rescreenCampaignsForList(id);
     }

@@ -939,6 +939,107 @@ export interface RecipientIssue {
   reason: string;
 }
 
+export const ReviewSnapshotStatusSchema = z.enum([
+  "BUILDING",
+  "FAILED",
+  "ACTIVE",
+  "SUPERSEDED",
+  "APPROVED",
+  "REJECTED",
+  "WITHDRAWN",
+]);
+export type ReviewSnapshotStatus = z.infer<typeof ReviewSnapshotStatusSchema>;
+
+export type ReviewPersonalizationStatus = "READY" | "FALLBACK" | "MISSING";
+
+export interface ReviewPersonalizationSummaryDto {
+  total: number;
+  fullyPersonalized: number;
+  usingFallback: number;
+  missingRequired: number;
+  unresolvedPlaceholders: number;
+  suppressed: number;
+  invalidTemplateVariables: string[];
+}
+
+export interface ReviewSnapshotMetaDto {
+  id: string;
+  campaignId: string;
+  submissionVersion: number;
+  snapshotHash: string | null;
+  status: ReviewSnapshotStatus;
+  submittedById: string | null;
+  submittedAt: string | null;
+  decidedById: string | null;
+  decidedAt: string | null;
+  decisionNote: string | null;
+}
+
+export interface ReviewRecipientStepDto {
+  stepIndex: number;
+  templateId: string;
+  templateName: string;
+  templateVersion: number;
+  assignmentSource: string;
+  personalizationStatus: ReviewPersonalizationStatus;
+  missingFields: string[];
+  fallbackFields: string[];
+  unresolvedPlaceholders: string[];
+}
+
+export interface ReviewAudienceItemDto {
+  id: string;
+  contactId: string | null;
+  email: string;
+  firstName: string | null;
+  lastName: string | null;
+  company: string | null;
+  title: string | null;
+  referencedCustomFields: Record<string, string>;
+  personalizationStatus: ReviewPersonalizationStatus;
+  effectiveGreeting: string;
+  suppressed: boolean;
+  suppressionReason: string | null;
+  steps?: ReviewRecipientStepDto[];
+}
+
+export interface ReviewAudienceDto {
+  campaignId: string;
+  snapshot: ReviewSnapshotMetaDto | null;
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summary: ReviewPersonalizationSummaryDto;
+  items: ReviewAudienceItemDto[];
+}
+
+export interface ReviewTemplateItemDto {
+  id: string;
+  name: string;
+  version: number;
+  scope: string;
+  role: string;
+  subject: string;
+  bodyHtml: string;
+  bodyText: string | null;
+  placeholders: Array<{ name: string; fallback?: string; required: boolean }>;
+  validationErrors: string[];
+  samplePreview?: {
+    recipientEmail: string;
+    subject: string;
+    html: string;
+    text: string;
+    missingFields: string[];
+  };
+}
+
+export interface ReviewTemplatesDto {
+  campaignId: string;
+  snapshot: ReviewSnapshotMetaDto | null;
+  templates: ReviewTemplateItemDto[];
+}
+
 /** Pre-approval check of every recipient against the current templates and rules */
 export interface CampaignReviewDto {
   total: number;
@@ -967,11 +1068,18 @@ export interface CampaignReviewDto {
   }[];
   /** Fingerprint of the template content reviewed; approval must echo it back */
   contentHash: string;
+  /** Present when backed by an immutable review snapshot (ACTIVE or APPROVED) */
+  snapshotId?: string | null;
+  snapshotHash?: string | null;
+  submissionVersion?: number | null;
+  snapshotStatus?: ReviewSnapshotStatus | null;
 }
 
 export const ApproveInputSchema = z.object({
-  contentHash: z.string().min(1),
-  ready: z.number().int().nonnegative(),
+  contentHash: z.string().min(1).optional(),
+  ready: z.number().int().nonnegative().optional(),
+  snapshotId: z.string().min(1).optional(),
+  snapshotHash: z.string().min(1).optional(),
 });
 
 export interface SendDto {
