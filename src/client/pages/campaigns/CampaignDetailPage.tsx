@@ -169,7 +169,13 @@ function TestSendDialog({ campaign, onClose }: { campaign: CampaignDetail; onClo
 function ApproveDialog({ campaign, review, onClose, onDone }: { campaign: CampaignDetail; review: CampaignReviewDto; onClose: () => void; onDone: () => void }) {
   const [checked, setChecked] = useState(false);
   const approve = useMutation({
-    mutationFn: () => api.post(`/api/campaigns/${campaign.id}/approve`, { contentHash: review.contentHash, ready: review.ready }),
+    mutationFn: () =>
+      api.post(
+        `/api/campaigns/${campaign.id}/approve`,
+        review.snapshotId && review.snapshotHash
+          ? { snapshotId: review.snapshotId, snapshotHash: review.snapshotHash }
+          : { contentHash: review.contentHash, ready: review.ready }
+      ),
     onSuccess: onDone,
   });
   const skipped = review.total - review.ready;
@@ -785,7 +791,7 @@ export function CampaignDetailPage() {
         )}
 
         {tab === "templates" && (
-          <TemplateRulesPanel campaign={c} readOnly={c.status !== "DRAFT"} />
+          <TemplateRulesPanel campaign={c} readOnly={c.status !== "DRAFT"} fromLine={fromLine} />
         )}
 
         {tab === "analytics" && !preApproval && (

@@ -181,7 +181,12 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
     });
   };
 
-  const previouslyContactedEmails = rows.filter((r) => r.evidence.latestSend && !r.hardBlocked).map((r) => r.email);
+  const unexcludedContactedEmails = rows
+    .filter((r) => r.evidence.latestSend && !r.hardBlocked && r.effectiveDecision !== "EXCLUDE")
+    .map((r) => r.email);
+  const excludedContactedCount = rows.filter(
+    (r) => r.evidence.latestSend && !r.hardBlocked && r.effectiveDecision === "EXCLUDE"
+  ).length;
 
   return (
     <Panel
@@ -214,7 +219,7 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
                 onClick={() => { setFilter(key); setPage(1); }}
                 className={cn(
                   "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors",
-                  filter === key ? "bg-ink text-white" : "text-ink-subtle hover:text-ink hover:bg-surface-muted"
+                  filter === key ? "bg-brand text-white" : "text-ink-subtle hover:text-ink hover:bg-surface-muted"
                 )}
               >
                 {label}
@@ -223,16 +228,22 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {previouslyContactedEmails.length > 0 && (
+            {unexcludedContactedEmails.length > 0 ? (
               <Button
                 size="sm"
                 variant="secondary"
+                loading={decide.isPending}
                 disabled={decide.isPending}
-                onClick={() => decide.mutate({ emails: previouslyContactedEmails, decision: "EXCLUDE" })}
+                title="Excludes all recipients who were previously contacted so you don't email them twice."
+                onClick={() => decide.mutate({ emails: unexcludedContactedEmails, decision: "EXCLUDE" })}
               >
-                Exclude contacted ({num(previouslyContactedEmails.length)})
+                Exclude already contacted ({num(unexcludedContactedEmails.length)})
               </Button>
-            )}
+            ) : excludedContactedCount > 0 ? (
+              <Badge tone="success">
+                All {num(excludedContactedCount)} contacted excluded
+              </Badge>
+            ) : null}
             {selected.size > 0 && (
               <>
                 <Button
@@ -265,8 +276,8 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
 
         {/* Inline Founder/Founder Office override prompt */}
         {overrideTarget && (
-          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs space-y-2">
-            <p className="font-medium text-amber-900">
+          <div className="rounded-lg border border-warning/30 bg-warning-soft p-3 text-xs space-y-2">
+            <p className="font-medium text-warning">
               Override block for {overrideTarget.email} ({SCREENING_CATEGORY_LABELS[overrideTarget.category]})
             </p>
             <input
@@ -274,7 +285,7 @@ export function RecipientScreeningPanel({ campaignId }: { campaignId: string }) 
               value={overrideReason}
               onChange={(e) => setOverrideReason(e.target.value)}
               placeholder="Written reason for override (audited)…"
-              className="w-full rounded-md border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-ink"
+              className="w-full rounded-md border border-warning/30 bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-brand focus:outline-none"
             />
             <div className="flex gap-2">
               <Button

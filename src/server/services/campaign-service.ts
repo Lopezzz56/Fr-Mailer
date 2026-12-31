@@ -15,7 +15,14 @@ import { audit } from "../lib/audit.js";
 import { liveSendingBlocker } from "../config.js";
 import { contactMergeData, htmlToText, renderEmail, validateTemplate, type TemplateParts } from "../../shared/merge.js";
 import { FOUNDER_SELF_APPROVAL_ALLOWED } from "../../shared/auth.js";
-import { SUPPRESSION_REASON_LABELS, type CampaignReviewDto, type CampaignStatus } from "../../shared/types.js";
+import { z } from "zod";
+import {
+  CampaignAutomationModeSchema,
+  CampaignInputSchema,
+  SUPPRESSION_REASON_LABELS,
+  type CampaignReviewDto,
+  type CampaignStatus,
+} from "../../shared/types.js";
 import { getTransport, messageIdDomain } from "./mailer.js";
 import { revalidateSendAuthority, resolveAndValidateCampaignSender } from "./sender-identity.js";
 import { unsubscribeHeaders, unsubscribeUrl, withFooter } from "./unsubscribe.js";
@@ -33,12 +40,28 @@ import { acquireRecipientLock } from "../lib/recipient-lock.js";
 import { hashString, screenCampaignRecipients } from "./recipient-screening.js";
 import { enqueueContactVerification, isVerificationStale } from "./email-verification.js";
 import {
+  CampaignScheduleConfigSchema,
   DEFAULT_ALLOWED_DAYS,
   calculateStepScheduledTime,
   isAfterEndDate,
   type CampaignScheduleConfig,
 } from "../../shared/scheduling.js";
 import { downloadTemplateAttachment, storedAttachments, type StoredTemplateAttachment } from "./template-storage.js";
+import {
+  acquireSnapshotLock,
+  buildSnapshotRecipientRow,
+  canonicalJson,
+  createAndFinalizeReviewSnapshot,
+  getCampaignReferencedCustomFieldKeys,
+  getLatestSnapshotForCampaign,
+  getSnapshotRecipientsForApproval,
+  iterateSnapshotRecipientBatches,
+  transitionSnapshotStatus,
+  withdrawActiveSnapshotForCampaign,
+  type SnapshotConfigInput,
+  type SnapshotCreateHooks,
+  type SnapshotRecipientRowInput,
+} from "./campaign-review-snapshot.js";
 
 type Tx = Prisma.TransactionClient;
 
@@ -117,7 +140,28 @@ interface ReviewWork {
   skipped: SkippedRecipient[];
 }
 
-export async function buildReview(campaignId: string, db: Tx | typeof prisma = prisma, sampleSize = 5): Promise<ReviewWork> {
+export interface CampaignEvaluationContext {
+  campaign: Awaited<ReturnType<typeof getCampaignOr404>>;
+  eligibleTemplates: EligibleTemplate[];
+  defaultTemplateEntry: EligibleTemplate;
+  rules: SelectionRule[];
+  assignmentMode: ReturnType<typeof detectCampaignAssignmentMode>;
+  sequenceStepEntries: SequenceStepTemplateEntry[];
+  overridesMap: Map<string, { contactId: string; templateId: string; reason: string | null }>;
+  customOverridesMap: Map<string, Awaited<ReturnType<typeof getCampaignOr404>>["recipientOverrides"][number]>;
+  members: Array<any>;
+  suppressedBy: Map<string, keyof typeof SUPPRESSION_REASON_LABELS>;
+  bouncedEmails: Set<string>;
+}
+
+/**
+ * Loads all inputs needed for deterministic recipient evaluation and snapshot fingerprinting.
+ * Reused by both `buildReview()` and immutable snapshot creation (single source of truth).
+ */
+export async function loadCampaignEvaluationContext(
+  campaignId: string,
+  db: Tx | typeof prisma = prisma
+): Promise<CampaignEvaluationContext> {
   const campaign = await getCampaignOr404(campaignId, db);
 
   const eligibleTemplates: EligibleTemplate[] = campaign.campaignTemplates.length
@@ -143,6 +187,247 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
           isFallback: true,
         },
       ];
+
+  const rules: SelectionRule[] = campaign.rules.map((r) => ({
+    id: r.id,
+    templateId: r.templateId,
+    priority: r.priority,
+    hotelSegment: r.hotelSegment,
+    contactPersona: r.contactPersona,
+    requiresVerified: r.requiresVerified,
+    minConfidence: r.minConfidence,
+    city: r.city,
+    description: r.description,
+  }));
+
+  const overridesMap = new Map(
+    campaign.recipientOverrides.map((o) => [o.contactId, { contactId: o.contactId, templateId: o.templateId, reason: o.reason }])
+  );
+  const customOverridesMap = new Map(campaign.recipientOverrides.map((o) => [o.contactId, o]));
+
+  const members = await db.listMembership.findMany({
+    where: { contactListId: campaign.contactListId },
+    include: { contact: true },
+    orderBy: { addedAt: "asc" },
+  });
+  const emails = members.map((m) => m.contact.email);
+  const [suppressions, bouncedSends] = await Promise.all([
+    emails.length ? db.suppressionEntry.findMany({ where: { email: { in: emails } } }) : Promise.resolve([]),
+    emails.length
+      ? db.send.findMany({
+          where: { email: { in: emails }, bouncedAt: { not: null } },
+          select: { email: true },
+          distinct: ["email"],
+        })
+      : Promise.resolve([]),
+  ]);
+  const suppressedBy = new Map(
+    suppressions.filter((s) => !s.expiresAt || s.expiresAt > new Date()).map((s) => [s.email.toLowerCase(), s.reason])
+  );
+  const bouncedEmails = new Set(bouncedSends.map((b) => b.email.toLowerCase()));
+
+  const assignmentMode = detectCampaignAssignmentMode(rules);
+  const sequenceStepEntries: SequenceStepTemplateEntry[] = campaign.sequenceSteps.map((st) => ({
+    stepIndex: st.stepIndex,
+    templateId: st.templateId,
+    template: st.template
+      ? {
+          id: st.template.id,
+          name: st.template.name,
+          subject: st.template.subject,
+          bodyHtml: st.template.bodyHtml,
+          bodyText: st.template.bodyText,
+          version: st.template.version,
+          attachments: storedAttachments(st.template.attachments),
+          isFallback: false,
+        }
+      : null,
+    purpose: st.purpose,
+    delayDays: st.delayDays,
+    delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+  }));
+
+  const defaultTemplateEntry: EligibleTemplate = {
+    id: campaign.template.id,
+    name: campaign.template.name,
+    subject: campaign.template.subject,
+    bodyHtml: campaign.template.bodyHtml,
+    bodyText: campaign.template.bodyText,
+    version: campaign.template.version,
+    attachments: storedAttachments(campaign.template.attachments),
+    isFallback: true,
+  };
+
+  return {
+    campaign,
+    eligibleTemplates,
+    defaultTemplateEntry,
+    rules,
+    assignmentMode,
+    sequenceStepEntries,
+    overridesMap,
+    customOverridesMap,
+    members,
+    suppressedBy,
+    bouncedEmails,
+  };
+}
+
+export function contextToSnapshotConfigInput(ctx: CampaignEvaluationContext): SnapshotConfigInput {
+  return {
+    campaignId: ctx.campaign.id,
+    outreachType: ctx.campaign.outreachType,
+    templateId: ctx.campaign.templateId,
+    contactListId: ctx.campaign.contactListId,
+    assignmentMode: ctx.assignmentMode,
+    deliverySettings: {
+      fromName: ctx.campaign.fromName,
+      fromEmail: ctx.campaign.fromEmail ?? null,
+      replyTo: ctx.campaign.replyTo ?? null,
+      mailboxId: ctx.campaign.mailboxId ?? null,
+      outreachIdentityId: ctx.campaign.outreachIdentityId ?? null,
+      sendRatePerMinute: ctx.campaign.sendRatePerMinute,
+      automationMode: ctx.campaign.automationMode,
+      scheduleConfig: ctx.campaign.scheduleConfig ?? null,
+    },
+    eligibleTemplates: ctx.eligibleTemplates,
+    sequenceSteps: ctx.campaign.sequenceSteps.map((st) => ({
+      stepIndex: st.stepIndex,
+      templateId: st.templateId,
+      subjectMode: st.subjectMode,
+      customSubject: st.customSubject,
+      delayDays: st.delayDays,
+      delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+      purpose: st.purpose,
+      template: st.template
+        ? {
+            id: st.template.id,
+            name: st.template.name,
+            version: st.template.version,
+            subject: st.template.subject,
+            bodyHtml: st.template.bodyHtml,
+            bodyText: st.template.bodyText,
+            attachments: st.template.attachments,
+          }
+        : null,
+    })),
+    rules: ctx.rules,
+    overrides: ctx.campaign.recipientOverrides.map((o) => ({
+      contactId: o.contactId,
+      templateId: o.templateId,
+      isCustom: o.isCustom,
+      customSubject: o.customSubject,
+      customBodyHtml: o.customBodyHtml,
+      customBodyText: o.customBodyText,
+      reason: o.reason,
+    })),
+    members: ctx.members,
+    suppressedByEmail: ctx.suppressedBy,
+    bouncedEmails: ctx.bouncedEmails,
+    isVerificationStaleFn: isVerificationStale,
+  };
+}
+
+/**
+ * Evaluates Step 0 template selection and rendering for a single contact using
+ * the exact same dispatch template-selection engine and override rules.
+ */
+export function evaluateRecipientStep0(ctx: CampaignEvaluationContext, contact: any) {
+  const selection = resolveCampaignTemplateForStep({
+    mode: ctx.assignmentMode,
+    sequenceStep: 0,
+    defaultTemplateId: ctx.campaign.templateId,
+    defaultTemplate: ctx.defaultTemplateEntry,
+    eligibleTemplates: ctx.eligibleTemplates,
+    sequenceSteps: ctx.sequenceStepEntries,
+    rules: ctx.rules,
+    overrides: ctx.overridesMap,
+    recipient: {
+      id: contact.id,
+      email: contact.email,
+      firstName: contact.firstName,
+      lastName: contact.lastName,
+      company: contact.company,
+      title: contact.title,
+      hotelSegment: contact.hotelSegment,
+      hotelSegmentConfidence: contact.hotelSegmentConfidence,
+      hotelSegmentStatus: contact.hotelSegmentStatus,
+      contactPersona: contact.contactPersona,
+      contactPersonaConfidence: contact.contactPersonaConfidence,
+      contactPersonaStatus: contact.contactPersonaStatus,
+      customFields:
+        typeof contact.customFields === "object" && contact.customFields !== null
+          ? (contact.customFields as Record<string, string>)
+          : {},
+    },
+  });
+
+  const customOverride = ctx.customOverridesMap.get(contact.id);
+  let rendered: ReturnType<typeof renderEmail>;
+  let targetTemplateId = selection.templateId;
+  let targetTemplateVersion = selection.template.version;
+  let targetTemplateName = selection.templateName;
+  let targetTemplateParts: TemplateParts = {
+    subject: selection.template.subject,
+    bodyHtml: selection.template.bodyHtml,
+    bodyText: selection.template.bodyText,
+  };
+  let targetAttachments = selection.template.attachments ?? [];
+  let assignmentSource = selection.assignmentSource;
+  let assignmentReason = selection.explanation;
+  let isCustom = false;
+
+  if (customOverride && customOverride.isCustom && customOverride.customSubject && customOverride.customBodyHtml) {
+    rendered = {
+      subject: customOverride.customSubject,
+      html: customOverride.customBodyHtml,
+      text: customOverride.customBodyText || htmlToText(customOverride.customBodyHtml),
+      missingFields: [],
+    };
+    targetTemplateParts = {
+      subject: customOverride.customSubject,
+      bodyHtml: customOverride.customBodyHtml,
+      bodyText: customOverride.customBodyText || htmlToText(customOverride.customBodyHtml),
+    };
+    assignmentSource = "OVERRIDE";
+    assignmentReason = customOverride.reason || "Customized by user";
+    isCustom = true;
+    if (customOverride.template) {
+      targetTemplateId = customOverride.template.id;
+      targetTemplateVersion = customOverride.template.version;
+      targetTemplateName = customOverride.template.name;
+      targetAttachments = storedAttachments(customOverride.template.attachments);
+    }
+  } else {
+    rendered = renderEmail(targetTemplateParts, contactMergeData(contact));
+  }
+
+  return {
+    rendered,
+    templateId: targetTemplateId,
+    templateVersion: targetTemplateVersion,
+    templateName: targetTemplateName,
+    templateParts: targetTemplateParts,
+    attachments: targetAttachments,
+    assignmentSource,
+    assignmentReason,
+    isCustom,
+  };
+}
+
+export async function buildReview(campaignId: string, db: Tx | typeof prisma = prisma, sampleSize = 5): Promise<ReviewWork> {
+  const ctx = await loadCampaignEvaluationContext(campaignId, db);
+  const {
+    campaign,
+    eligibleTemplates,
+    defaultTemplateEntry,
+    rules,
+    assignmentMode,
+    sequenceStepEntries,
+    members,
+    suppressedBy,
+    bouncedEmails,
+  } = ctx;
 
   const templateErrors: string[] = [];
   const validatedTemplateIds = new Set<string>();
@@ -189,81 +474,12 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
     }
   }
 
-  const rules: SelectionRule[] = campaign.rules.map((r) => ({
-    id: r.id,
-    templateId: r.templateId,
-    priority: r.priority,
-    hotelSegment: r.hotelSegment,
-    contactPersona: r.contactPersona,
-    requiresVerified: r.requiresVerified,
-    minConfidence: r.minConfidence,
-    city: r.city,
-    description: r.description,
-  }));
-
-  const overridesMap = new Map(
-    campaign.recipientOverrides.map((o) => [o.contactId, { contactId: o.contactId, templateId: o.templateId, reason: o.reason }])
-  );
-  const customOverridesMap = new Map(
-    campaign.recipientOverrides.map((o) => [o.contactId, o])
-  );
-
-  const members = await db.listMembership.findMany({
-    where: { contactListId: campaign.contactListId },
-    include: { contact: true },
-    orderBy: { addedAt: "asc" },
-  });
-  const emails = members.map((m) => m.contact.email);
-  const [suppressions, bouncedSends] = await Promise.all([
-    emails.length ? db.suppressionEntry.findMany({ where: { email: { in: emails } } }) : Promise.resolve([]),
-    emails.length
-      ? db.send.findMany({
-          where: { email: { in: emails }, bouncedAt: { not: null } },
-          select: { email: true },
-          distinct: ["email"],
-        })
-      : Promise.resolve([]),
-  ]);
-  const suppressedBy = new Map(suppressions.filter((s) => !s.expiresAt || s.expiresAt > new Date()).map((s) => [s.email.toLowerCase(), s.reason]));
-  const bouncedEmails = new Set(bouncedSends.map((b) => b.email.toLowerCase()));
   const staleOrUnverified = members
     .map((m) => m.contact)
     .filter((c) => !c.emailVerificationStatus || isVerificationStale(c.emailVerifiedAt));
   if (staleOrUnverified.length > 0) {
     enqueueContactVerification(staleOrUnverified);
   }
-
-  const assignmentMode = detectCampaignAssignmentMode(rules);
-  const sequenceStepEntries: SequenceStepTemplateEntry[] = campaign.sequenceSteps.map((st) => ({
-    stepIndex: st.stepIndex,
-    templateId: st.templateId,
-    template: st.template
-      ? {
-          id: st.template.id,
-          name: st.template.name,
-          subject: st.template.subject,
-          bodyHtml: st.template.bodyHtml,
-          bodyText: st.template.bodyText,
-          version: st.template.version,
-          attachments: storedAttachments(st.template.attachments),
-          isFallback: false,
-        }
-      : null,
-    purpose: st.purpose,
-    delayDays: st.delayDays,
-    delayBusinessDaysOnly: st.delayBusinessDaysOnly,
-  }));
-
-  const defaultTemplateEntry: EligibleTemplate = {
-    id: campaign.template.id,
-    name: campaign.template.name,
-    subject: campaign.template.subject,
-    bodyHtml: campaign.template.bodyHtml,
-    bodyText: campaign.template.bodyText,
-    version: campaign.template.version,
-    attachments: storedAttachments(campaign.template.attachments),
-    isFallback: true,
-  };
 
   const step0Entry = sequenceStepEntries.find((s) => s.stepIndex === 0);
   const sequenceSummary = sequenceStepEntries.length > 0
@@ -362,69 +578,17 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
       work.review.issueCount++;
     }
 
-    const selection = resolveCampaignTemplateForStep({
-      mode: assignmentMode,
-      sequenceStep: 0,
-      defaultTemplateId: campaign.templateId,
-      defaultTemplate: defaultTemplateEntry,
-      eligibleTemplates,
-      sequenceSteps: sequenceStepEntries,
-      rules,
-      overrides: overridesMap,
-      recipient: {
-        id: contact.id,
-        email: contact.email,
-        firstName: contact.firstName,
-        lastName: contact.lastName,
-        company: contact.company,
-        title: contact.title,
-        hotelSegment: contact.hotelSegment,
-        hotelSegmentConfidence: contact.hotelSegmentConfidence,
-        hotelSegmentStatus: contact.hotelSegmentStatus,
-        contactPersona: contact.contactPersona,
-        contactPersonaConfidence: contact.contactPersonaConfidence,
-        contactPersonaStatus: contact.contactPersonaStatus,
-        customFields:
-          typeof contact.customFields === "object" && contact.customFields !== null
-            ? (contact.customFields as Record<string, string>)
-            : {},
-      },
-    });
-
-    const customOverride = customOverridesMap.get(contact.id);
-    let rendered: ReturnType<typeof renderEmail>;
-    let targetTemplateId = selection.templateId;
-    let targetTemplateVersion = selection.template.version;
-    let targetTemplateName = selection.templateName;
-    let targetAttachments = selection.template.attachments ?? [];
-    let assignmentSource = selection.assignmentSource;
-    let assignmentReason = selection.explanation;
-    let isCustom = false;
-
-    if (customOverride && customOverride.isCustom && customOverride.customSubject && customOverride.customBodyHtml) {
-      rendered = {
-        subject: customOverride.customSubject,
-        html: customOverride.customBodyHtml,
-        text: customOverride.customBodyText || htmlToText(customOverride.customBodyHtml),
-        missingFields: [],
-      };
-      assignmentSource = "OVERRIDE";
-      assignmentReason = customOverride.reason || "Customized by user";
-      isCustom = true;
-      if (customOverride.template) {
-        targetTemplateId = customOverride.template.id;
-        targetTemplateVersion = customOverride.template.version;
-        targetTemplateName = customOverride.template.name;
-        targetAttachments = storedAttachments(customOverride.template.attachments);
-      }
-    } else {
-      const parts: TemplateParts = {
-        subject: selection.template.subject,
-        bodyHtml: selection.template.bodyHtml,
-        bodyText: selection.template.bodyText,
-      };
-      rendered = renderEmail(parts, contactMergeData(contact));
-    }
+    const step0 = evaluateRecipientStep0(ctx, contact);
+    const {
+      rendered,
+      templateId: targetTemplateId,
+      templateVersion: targetTemplateVersion,
+      templateName: targetTemplateName,
+      attachments: targetAttachments,
+      assignmentSource,
+      assignmentReason,
+      isCustom,
+    } = step0;
 
     if (rendered.missingFields.length) {
       work.review.missingFields.push({ email: contact.email, contactId: contact.id, fields: rendered.missingFields });
@@ -674,7 +838,277 @@ export async function buildReview(campaignId: string, db: Tx | typeof prisma = p
   return work;
 }
 
-export async function reviewCampaign(id: string) {
+export async function reviewCampaign(id: string): Promise<CampaignReviewDto> {
+  const snapshot = await getLatestSnapshotForCampaign(id, ["ACTIVE", "APPROVED"]);
+  if (snapshot) {
+    const cfg = snapshot.templateConfig;
+    const summary = snapshot.summary ?? {
+      total: 0,
+      fullyPersonalized: 0,
+      usingFallback: 0,
+      missingRequired: 0,
+      unresolvedPlaceholders: 0,
+      suppressed: 0,
+      invalidTemplateVariables: [],
+    };
+    const frozenTotals = await prisma.$queryRaw<Array<{ total: number }>>`
+      SELECT COUNT(*)::int AS "total"
+      FROM "campaign_review_recipients"
+      WHERE "snapshotId" = ${snapshot.id}
+    `;
+    const totalCount = frozenTotals[0]?.total ?? 0;
+    const now = new Date();
+    const liveSuppressions = await prisma.$queryRaw<Array<{ email: string; contactId: string | null; reason: keyof typeof SUPPRESSION_REASON_LABELS }>>`
+      SELECT r."email"::text AS "email", r."contactId", s."reason"::text AS "reason"
+      FROM "campaign_review_recipients" r
+      INNER JOIN "suppression_entries" s ON lower(s."email"::text) = lower(r."email"::text)
+      WHERE r."snapshotId" = ${snapshot.id}
+        AND (s."expiresAt" IS NULL OR s."expiresAt" > ${now})
+      ORDER BY lower(r."email"::text) ASC
+    `;
+    const suppressedEmailSet = new Set(liveSuppressions.map((s) => s.email.toLowerCase()));
+    const suppressedList: CampaignReviewDto["suppressed"] = liveSuppressions.map((s) => ({
+      email: s.email,
+      contactId: s.contactId ?? "",
+      reason: `Suppressed: ${SUPPRESSION_REASON_LABELS[s.reason]}`,
+    }));
+
+    const missingRows = await prisma.$queryRaw<
+      Array<{ email: string; contactId: string | null; missingFields: string[]; unresolvedPlaceholders: string[] }>
+    >`
+      SELECT r."email"::text AS "email", r."contactId",
+             COALESCE(s."missingFields", ARRAY[]::text[]) AS "missingFields",
+             COALESCE(s."unresolvedPlaceholders", ARRAY[]::text[]) AS "unresolvedPlaceholders"
+      FROM "campaign_review_recipients" r
+      LEFT JOIN "campaign_review_recipient_steps" s ON s."recipientId" = r."id" AND s."stepIndex" = 0
+      WHERE r."snapshotId" = ${snapshot.id}
+        AND (
+          r."personalizationStatus" = 'MISSING'
+          OR cardinality(COALESCE(s."missingFields", ARRAY[]::text[])) > 0
+          OR cardinality(COALESCE(s."unresolvedPlaceholders", ARRAY[]::text[])) > 0
+        )
+      ORDER BY lower(r."email"::text) ASC
+    `;
+    const missingList: CampaignReviewDto["missingFields"] = missingRows
+      .filter((r) => !suppressedEmailSet.has(r.email.toLowerCase()))
+      .map((r) => ({
+        email: r.email,
+        contactId: r.contactId ?? "",
+        fields: r.missingFields.length > 0 ? r.missingFields : r.unresolvedPlaceholders,
+      }));
+
+    const breakdownRows = await prisma.$queryRaw<Array<{ templateId: string; count: number }>>`
+      SELECT s."templateId", COUNT(*)::int AS "count"
+      FROM "campaign_review_recipients" r
+      INNER JOIN "campaign_review_recipient_steps" s ON s."recipientId" = r."id" AND s."stepIndex" = 0
+      LEFT JOIN "suppression_entries" sup
+        ON lower(sup."email"::text) = lower(r."email"::text)
+       AND (sup."expiresAt" IS NULL OR sup."expiresAt" > ${now})
+      WHERE r."snapshotId" = ${snapshot.id}
+        AND sup."email" IS NULL
+        AND r."personalizationStatus" <> 'MISSING'
+        AND cardinality(s."missingFields") = 0
+        AND cardinality(s."unresolvedPlaceholders") = 0
+      GROUP BY s."templateId"
+    `;
+    const countsByTemplate = new Map(breakdownRows.map((b) => [b.templateId, b.count]));
+    const readyCount = Math.max(0, totalCount - suppressedList.length - missingList.length);
+
+    // Bounded sample preview query (LIMIT 5 — never loads the full audience)
+    const sampleRows = await prisma.$queryRaw<
+      Array<{
+        id: string;
+        contactId: string | null;
+        email: string;
+        firstName: string | null;
+        lastName: string | null;
+        company: string | null;
+        title: string | null;
+        phone: string | null;
+        hotelSegment: string | null;
+        contactPersona: string | null;
+        referencedCustomFields: Record<string, string> | null;
+        step0TemplateId: string;
+        step0TemplateName: string;
+        step0TemplateVersion: number;
+        step0AssignmentSource: string;
+      }>
+    >`
+      SELECT
+        r."id", r."contactId", r."email"::text AS "email",
+        r."firstName", r."lastName", r."company", r."title",
+        r."phone", r."hotelSegment", r."contactPersona", r."referencedCustomFields",
+        s."templateId" AS "step0TemplateId",
+        s."templateName" AS "step0TemplateName",
+        s."templateVersion" AS "step0TemplateVersion",
+        s."assignmentSource" AS "step0AssignmentSource"
+      FROM "campaign_review_recipients" r
+      INNER JOIN "campaign_review_recipient_steps" s ON s."recipientId" = r."id" AND s."stepIndex" = 0
+      LEFT JOIN "suppression_entries" sup
+        ON lower(sup."email"::text) = lower(r."email"::text)
+       AND (sup."expiresAt" IS NULL OR sup."expiresAt" > ${now})
+      WHERE r."snapshotId" = ${snapshot.id}
+        AND sup."email" IS NULL
+        AND r."personalizationStatus" <> 'MISSING'
+        AND cardinality(s."missingFields") = 0
+        AND cardinality(s."unresolvedPlaceholders") = 0
+      ORDER BY lower(r."email"::text) ASC, r."id" ASC
+      LIMIT 5
+    `;
+
+    const templateById = new Map(cfg.templates.map((t) => [t.id, t]));
+    const overrideByContactId = new Map(cfg.overrides.map((o) => [o.contactId, o]));
+    const sample: CampaignReviewDto["sample"] = [];
+
+    for (const r of sampleRows) {
+      {
+        const mergeData = contactMergeData({
+          email: r.email,
+          firstName: r.firstName,
+          lastName: r.lastName,
+          company: r.company,
+          title: r.title,
+          phone: r.phone,
+          hotelSegment: r.hotelSegment,
+          contactPersona: r.contactPersona,
+          customFields: r.referencedCustomFields ?? {},
+        });
+        const customOverride = r.contactId ? overrideByContactId.get(r.contactId) : undefined;
+        let step0Rendered: ReturnType<typeof renderEmail>;
+        let step0Attachments: string[] = [];
+        if (customOverride && customOverride.isCustom && customOverride.customSubject && customOverride.customBodyHtml) {
+          step0Rendered = {
+            subject: customOverride.customSubject,
+            html: customOverride.customBodyHtml,
+            text: customOverride.customBodyText || htmlToText(customOverride.customBodyHtml),
+            missingFields: [],
+          };
+          step0Attachments = (templateById.get(customOverride.templateId)?.attachments ?? []).map((a) => a.name);
+        } else {
+          const tpl = templateById.get(r.step0TemplateId) ?? cfg.sequenceSteps.find((s) => s.stepIndex === 0);
+          step0Rendered = tpl
+            ? renderEmail({ subject: tpl.subject, bodyHtml: tpl.bodyHtml, bodyText: tpl.bodyText }, mergeData)
+            : { subject: "", html: "", text: "", missingFields: [] };
+          step0Attachments = (tpl?.attachments ?? []).map((a) => a.name);
+        }
+
+        let prevSubject = step0Rendered.subject;
+        const sequencePreviews =
+          cfg.sequenceSteps.length > 0
+            ? [...cfg.sequenceSteps]
+                .sort((a, b) => a.stepIndex - b.stepIndex)
+                .map((st) => {
+                  if (st.stepIndex === 0) {
+                    return {
+                      stepIndex: 0,
+                      label: "Main email",
+                      templateId: r.step0TemplateId,
+                      templateName: r.step0TemplateName,
+                      templateVersion: r.step0TemplateVersion,
+                      delayDays: 0,
+                      delayBusinessDaysOnly: true,
+                      subject: step0Rendered.subject,
+                      html: step0Rendered.html,
+                      text: step0Rendered.text,
+                      attachments: step0Attachments,
+                      missingFields: [],
+                    };
+                  }
+                  const rawSubject =
+                    st.subjectMode === "THREADED"
+                      ? /^re:\s*/i.test(prevSubject.trim())
+                        ? prevSubject.trim()
+                        : `Re: ${prevSubject.trim()}`
+                      : st.customSubject || st.subject;
+                  const renderedStep = renderEmail(
+                    { subject: rawSubject, bodyHtml: st.bodyHtml, bodyText: st.bodyText },
+                    mergeData
+                  );
+                  prevSubject = renderedStep.subject;
+                  return {
+                    stepIndex: st.stepIndex,
+                    label: `Follow-up ${st.stepIndex}`,
+                    templateId: st.templateId,
+                    templateName: st.templateName,
+                    templateVersion: st.templateVersion,
+                    delayDays: st.delayDays,
+                    delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+                    subject: renderedStep.subject,
+                    html: renderedStep.html,
+                    text: renderedStep.text,
+                    attachments: st.attachments.map((a) => a.name),
+                    missingFields: renderedStep.missingFields,
+                  };
+                })
+            : [
+                {
+                  stepIndex: 0,
+                  label: "Main email",
+                  templateId: r.step0TemplateId,
+                  templateName: r.step0TemplateName,
+                  templateVersion: r.step0TemplateVersion,
+                  delayDays: 0,
+                  delayBusinessDaysOnly: true,
+                  subject: step0Rendered.subject,
+                  html: step0Rendered.html,
+                  text: step0Rendered.text,
+                  attachments: step0Attachments,
+                  missingFields: [],
+                },
+              ];
+
+        sample.push({
+          contactId: r.contactId ?? "",
+          email: r.email,
+          subject: step0Rendered.subject,
+          html: step0Rendered.html,
+          text: step0Rendered.text,
+          missingFields: [],
+          templateId: r.step0TemplateId,
+          templateName: r.step0TemplateName,
+          assignmentSource: r.step0AssignmentSource as "SEQUENCE" | "OVERRIDE" | "RULE" | "FALLBACK",
+          assignmentReason: `Snapshot v${snapshot.submissionVersion}`,
+          attachments: step0Attachments,
+          isCustom: Boolean(customOverride?.isCustom),
+          sequencePreviews,
+        });
+      }
+    }
+
+    return {
+      total: totalCount,
+      ready: readyCount,
+      templateErrors: summary.invalidTemplateVariables ?? [],
+      missingFields: missingList,
+      suppressed: suppressedList,
+      issueCount: suppressedList.length + missingList.length,
+      sample,
+      templateBreakdown: cfg.templates.map((t) => ({
+        templateId: t.id,
+        templateName: t.name,
+        count: countsByTemplate.get(t.id) ?? 0,
+        isFallback: t.isFallback,
+      })),
+      rulesCount: cfg.rules.length,
+      assignmentMode: cfg.assignmentMode as "SEQUENCE_ONLY" | "RULE_BASED",
+      sequenceSummary: cfg.sequenceSteps.map((st) => ({
+        stepIndex: st.stepIndex,
+        label: st.stepIndex === 0 ? "Main template (Step 0)" : `Follow-up ${st.stepIndex}`,
+        templateId: st.templateId,
+        templateName: st.templateName,
+        templateVersion: st.templateVersion,
+        delayDays: st.delayDays,
+        delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+        purpose: st.purpose,
+      })),
+      contentHash: snapshot.snapshotHash ?? "",
+      snapshotId: snapshot.id,
+      snapshotHash: snapshot.snapshotHash,
+      submissionVersion: snapshot.submissionVersion,
+      snapshotStatus: snapshot.status,
+    };
+  }
+
   return (await buildReview(id)).review;
 }
 
@@ -682,15 +1116,57 @@ export async function reviewCampaign(id: string) {
 // Draft editing
 // ---------------------------------------------------------------------------
 
+export function assertEditableStatus(status: CampaignStatus, _user?: { role?: string }) {
+  if (status !== "DRAFT") {
+    throw AppError.conflict(
+      "NOT_EDITABLE",
+      status === "PENDING_APPROVAL"
+        ? "Withdraw the approval request before editing."
+        : "Only draft campaigns can be edited."
+    );
+  }
+}
+
+/**
+ * Canonical lock acquisition for campaign edits and approval.
+ * Always acquires `review_snapshot:<campaignId>` advisory lock first, then
+ * `FOR UPDATE` on the `campaigns` row to prevent deadlocks and races.
+ */
+export async function lockCampaignForUpdate(
+  tx: Tx,
+  id: string
+): Promise<{ status: CampaignStatus }> {
+  await acquireSnapshotLock(tx, id);
+  const rows = await tx.$queryRaw<Array<{ id: string; status: CampaignStatus }>>`
+    SELECT "id", "status"::text AS "status"
+    FROM "campaigns"
+    WHERE "id" = ${id}
+    FOR UPDATE
+  `;
+  if (!rows[0]) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
+  return { status: rows[0].status };
+}
+
+export const SnapshotDeliverySettingsSchema = z.object({
+  fromName: z.string().trim().min(1),
+  fromEmail: z.string().nullable(),
+  replyTo: z.string().nullable(),
+  mailboxId: z.string().nullable(),
+  outreachIdentityId: z.string().nullable(),
+  sendRatePerMinute: z.number().pipe(CampaignInputSchema.shape.sendRatePerMinute),
+  automationMode: CampaignAutomationModeSchema,
+  scheduleConfig: CampaignScheduleConfigSchema.nullable(),
+});
+
+export function isValidSnapshotDeliverySettings(
+  value: unknown
+): value is z.infer<typeof SnapshotDeliverySettingsSchema> {
+  return SnapshotDeliverySettingsSchema.safeParse(value).success;
+}
+
 export async function assertEditable(id: string, user?: { role?: string }) {
   const c = await getCampaignOr404(id);
-  const isReviewer = user?.role === "FOUNDER" || user?.role === "FOUNDER_OFFICE";
-  if (c.status === "PENDING_APPROVAL" && isReviewer) {
-    return c;
-  }
-  if (c.status !== "DRAFT") {
-    throw AppError.conflict("NOT_EDITABLE", c.status === "PENDING_APPROVAL" ? "Withdraw the approval request before editing." : "Only draft campaigns can be edited.");
-  }
+  assertEditableStatus(c.status, user);
   return c;
 }
 
@@ -698,23 +1174,289 @@ export async function assertEditable(id: string, user?: { role?: string }) {
 // Approval flow
 // ---------------------------------------------------------------------------
 
-export async function requestApproval(req: Request, id: string) {
-  const work = await buildReview(id);
-  if (work.review.templateErrors.length) {
-    throw AppError.badRequest("TEMPLATE_INVALID", `Fix the template first: ${work.review.templateErrors[0]}`);
+/**
+ * Single-pass helper that validates templates, sequence structure, and custom overrides
+ * against the loaded CampaignEvaluationContext without re-reading the audience.
+ */
+function collectCampaignTemplateErrors(ctx: CampaignEvaluationContext): string[] {
+  const { campaign, eligibleTemplates } = ctx;
+  const templateErrors: string[] = [];
+  const validatedTemplateIds = new Set<string>();
+  for (const t of eligibleTemplates) {
+    validatedTemplateIds.add(t.id);
+    const errs = validateTemplate({ subject: t.subject, bodyHtml: t.bodyHtml, bodyText: t.bodyText });
+    for (const e of errs) templateErrors.push(`[${t.name}] ${e}`);
   }
-  if (work.review.ready === 0) {
-    throw AppError.badRequest("NO_RECIPIENTS", work.review.total === 0 ? "The recipient list is empty." : "No recipient can receive this email yet. Fix the issues shown in the review.");
+  if (campaign.sequenceSteps.length > 0) {
+    const seenIndexes = new Set<number>();
+    const sortedSteps = [...campaign.sequenceSteps].sort((a, b) => a.stepIndex - b.stepIndex);
+    for (const st of sortedSteps) {
+      if (seenIndexes.has(st.stepIndex)) {
+        templateErrors.push(`[Sequence] Duplicate sequence step index ${st.stepIndex}.`);
+      }
+      seenIndexes.add(st.stepIndex);
+    }
+    if (!seenIndexes.has(0)) {
+      templateErrors.push("[Sequence] Missing Step 0 (main template) in sequence configuration.");
+    } else {
+      for (let expected = 0; expected < seenIndexes.size; expected++) {
+        if (!seenIndexes.has(expected)) {
+          templateErrors.push(`[Sequence] Sequence gap detected: Step ${expected} is missing.`);
+          break;
+        }
+      }
+    }
   }
-  await prisma.$transaction(async (tx) => {
-    await transition(tx, id, ["DRAFT"], { status: "PENDING_APPROVAL", approvalRequestedById: req.user!.id, approvalRequestedAt: new Date() }, "Only drafts can be submitted for approval.");
-    await audit(req, { action: "campaign.request_approval", entityType: "Campaign", entityId: id, metadata: { ready: work.review.ready, issues: work.review.issueCount } }, tx);
+  for (const st of campaign.sequenceSteps) {
+    if (!st.template) {
+      templateErrors.push(`[Step ${st.stepIndex}] Missing template mapping for sequence step ${st.stepIndex}.`);
+      continue;
+    }
+    if (!validatedTemplateIds.has(st.template.id)) {
+      validatedTemplateIds.add(st.template.id);
+      const errs = validateTemplate({
+        subject: st.template.subject,
+        bodyHtml: st.template.bodyHtml,
+        bodyText: st.template.bodyText,
+      });
+      for (const e of errs) templateErrors.push(`[Step ${st.stepIndex}: ${st.template.name}] ${e}`);
+    }
+  }
+  for (const o of campaign.recipientOverrides) {
+    if (o.isCustom && o.customSubject && o.customBodyHtml) {
+      const errs = validateTemplate({
+        subject: o.customSubject,
+        bodyHtml: o.customBodyHtml,
+        bodyText: o.customBodyText,
+      });
+      for (const e of errs) templateErrors.push(`[Custom Override ${o.contactId}] ${e}`);
+    }
+  }
+  return templateErrors;
+}
+
+/**
+ * Builds and finalizes an immutable CampaignReviewSnapshot from the live campaign state
+ * in a SINGLE audience pass, reusing `loadCampaignEvaluationContext()` and
+ * `evaluateRecipientStep0()` (exact dispatch parity).
+ */
+export async function submitCampaignReviewSnapshot(
+  campaignId: string,
+  submittedById: string,
+  opts: {
+    batchSize?: number;
+    abandonedBuildAgeMs?: number;
+    hooks?: SnapshotCreateHooks;
+    requireCampaignDraft?: boolean;
+    onFinalizeInTx?: Parameters<typeof createAndFinalizeReviewSnapshot>[0]["onFinalizeInTx"];
+  } = {}
+) {
+  const ctx = await loadCampaignEvaluationContext(campaignId);
+  const templateErrors = collectCampaignTemplateErrors(ctx);
+  const initialConfigInput = contextToSnapshotConfigInput(ctx);
+  const referencedCustomFieldKeys = getCampaignReferencedCustomFieldKeys(initialConfigInput);
+
+  let readyCount = 0;
+  let suppressedCount = 0;
+  let issueCount = 0;
+  const recipientRows: SnapshotRecipientRowInput[] = [];
+
+  for (const { contact } of ctx.members) {
+    const emailLower = contact.email.toLowerCase();
+    const suppressed = ctx.suppressedBy.has(emailLower);
+    const isPendingVerification = !contact.emailVerificationStatus || isVerificationStale(contact.emailVerifiedAt);
+    const isInvalid = ctx.bouncedEmails.has(emailLower) || (!isPendingVerification && contact.emailVerificationStatus === "INVALID");
+    const step0 = evaluateRecipientStep0(ctx, contact);
+
+    if (suppressed) {
+      suppressedCount++;
+      issueCount++;
+    } else if (!isInvalid && step0.rendered.missingFields.length === 0) {
+      readyCount++;
+    } else if (step0.rendered.missingFields.length > 0) {
+      issueCount++;
+    }
+
+    recipientRows.push(
+      buildSnapshotRecipientRow({
+        contact,
+        step0Template: {
+          id: step0.templateId,
+          name: step0.templateName,
+          version: step0.templateVersion,
+          subject: step0.templateParts.subject,
+          bodyHtml: step0.templateParts.bodyHtml,
+          bodyText: step0.templateParts.bodyText ?? null,
+        },
+        step0AssignmentSource: step0.assignmentSource,
+        step0RenderedSubject: step0.rendered.subject,
+        step0IsCustom: step0.isCustom,
+        sequenceSteps: ctx.campaign.sequenceSteps.map((st) => ({
+          stepIndex: st.stepIndex,
+          templateId: st.templateId,
+          subjectMode: st.subjectMode,
+          customSubject: st.customSubject,
+          template: st.template
+            ? {
+                id: st.template.id,
+                name: st.template.name,
+                version: st.template.version,
+                subject: st.template.subject,
+                bodyHtml: st.template.bodyHtml,
+                bodyText: st.template.bodyText,
+              }
+            : null,
+        })),
+        referencedCustomFieldKeys,
+        suppressed,
+      })
+    );
+  }
+
+  return createAndFinalizeReviewSnapshot({
+    campaignId,
+    submittedById,
+    initialConfigInput,
+    recipientRows,
+    suppressedCount,
+    invalidTemplateVariables: templateErrors,
+    loadLiveConfigInput: async (tx) => contextToSnapshotConfigInput(await loadCampaignEvaluationContext(campaignId, tx)),
+    requireCampaignDraft: opts.requireCampaignDraft,
+    onFinalizeInTx: opts.onFinalizeInTx,
+    batchSize: opts.batchSize,
+    abandonedBuildAgeMs: opts.abandonedBuildAgeMs,
+    hooks: opts.hooks,
+  });
+}
+
+export async function requestApproval(
+  req: Request,
+  id: string,
+  opts: { hooks?: SnapshotCreateHooks; batchSize?: number } = {}
+) {
+  // Single-pass load & preflight validation (no duplicate full-audience evaluation)
+  const ctx = await loadCampaignEvaluationContext(id);
+  if (ctx.campaign.status !== "DRAFT") {
+    throw AppError.conflict("INVALID_STATUS", "Only drafts can be submitted for approval.");
+  }
+  const templateErrors = collectCampaignTemplateErrors(ctx);
+  if (templateErrors.length) {
+    throw AppError.badRequest("TEMPLATE_INVALID", `Fix the template first: ${templateErrors[0]}`);
+  }
+
+  const initialConfigInput = contextToSnapshotConfigInput(ctx);
+  const referencedCustomFieldKeys = getCampaignReferencedCustomFieldKeys(initialConfigInput);
+
+  let readyCount = 0;
+  let suppressedCount = 0;
+  let issueCount = 0;
+  const recipientRows: SnapshotRecipientRowInput[] = [];
+
+  for (const { contact } of ctx.members) {
+    const emailLower = contact.email.toLowerCase();
+    const suppressed = ctx.suppressedBy.has(emailLower);
+    const isPendingVerification = !contact.emailVerificationStatus || isVerificationStale(contact.emailVerifiedAt);
+    const isInvalid = ctx.bouncedEmails.has(emailLower) || (!isPendingVerification && contact.emailVerificationStatus === "INVALID");
+    const step0 = evaluateRecipientStep0(ctx, contact);
+
+    if (suppressed) {
+      suppressedCount++;
+      issueCount++;
+    } else if (!isInvalid && step0.rendered.missingFields.length === 0) {
+      readyCount++;
+    } else if (step0.rendered.missingFields.length > 0) {
+      issueCount++;
+    }
+
+    recipientRows.push(
+      buildSnapshotRecipientRow({
+        contact,
+        step0Template: {
+          id: step0.templateId,
+          name: step0.templateName,
+          version: step0.templateVersion,
+          subject: step0.templateParts.subject,
+          bodyHtml: step0.templateParts.bodyHtml,
+          bodyText: step0.templateParts.bodyText ?? null,
+        },
+        step0AssignmentSource: step0.assignmentSource,
+        step0RenderedSubject: step0.rendered.subject,
+        step0IsCustom: step0.isCustom,
+        sequenceSteps: ctx.campaign.sequenceSteps.map((st) => ({
+          stepIndex: st.stepIndex,
+          templateId: st.templateId,
+          subjectMode: st.subjectMode,
+          customSubject: st.customSubject,
+          template: st.template
+            ? {
+                id: st.template.id,
+                name: st.template.name,
+                version: st.template.version,
+                subject: st.template.subject,
+                bodyHtml: st.template.bodyHtml,
+                bodyText: st.template.bodyText,
+              }
+            : null,
+        })),
+        referencedCustomFieldKeys,
+        suppressed,
+      })
+    );
+  }
+
+  if (readyCount === 0) {
+    throw AppError.badRequest(
+      "NO_RECIPIENTS",
+      ctx.members.length === 0
+        ? "The recipient list is empty."
+        : "No recipient can receive this email yet. Fix the issues shown in the review."
+    );
+  }
+
+  // Atomic: snapshot finalization + DRAFT -> PENDING_APPROVAL + audit log share ONE locked transaction
+  return createAndFinalizeReviewSnapshot({
+    campaignId: id,
+    submittedById: req.user!.id,
+    initialConfigInput,
+    recipientRows,
+    suppressedCount,
+    invalidTemplateVariables: [],
+    loadLiveConfigInput: async (tx) => contextToSnapshotConfigInput(await loadCampaignEvaluationContext(id, tx)),
+    requireCampaignDraft: true,
+    onFinalizeInTx: async (tx, finalized) => {
+      await transition(
+        tx,
+        id,
+        ["DRAFT"],
+        { status: "PENDING_APPROVAL", approvalRequestedById: req.user!.id, approvalRequestedAt: new Date() },
+        "Only drafts can be submitted for approval."
+      );
+      await audit(
+        req,
+        {
+          action: "campaign.request_approval",
+          entityType: "Campaign",
+          entityId: id,
+          metadata: {
+            ready: readyCount,
+            issues: issueCount,
+            snapshotId: finalized.snapshot.id,
+            submissionVersion: finalized.snapshot.submissionVersion,
+            snapshotHash: finalized.snapshot.snapshotHash,
+          },
+        },
+        tx
+      );
+    },
+    batchSize: opts.batchSize,
+    hooks: opts.hooks,
   });
 }
 
 export async function withdrawApproval(req: Request, id: string, note?: string) {
   await prisma.$transaction(async (tx) => {
     await transition(tx, id, ["PENDING_APPROVAL"], { status: "DRAFT", approvalRequestedById: null, approvalRequestedAt: null }, "This campaign isn't waiting for approval.");
+    await withdrawActiveSnapshotForCampaign(id, note ?? "Approval request withdrawn.", tx);
     await audit(req, { action: "campaign.return_to_draft", entityType: "Campaign", entityId: id, metadata: note ? { note } : {} }, tx);
   });
 }
@@ -940,7 +1682,12 @@ export async function saveRemainingAsDraft(req: Request, id: string): Promise<st
   });
 }
 
-export async function approveCampaign(req: Request, id: string, seen: { contentHash: string; ready: number }) {
+export async function approveCampaign(
+  req: Request,
+  id: string,
+  seen: { contentHash?: string; ready?: number; snapshotId?: string; snapshotHash?: string },
+  hooks?: { afterLock?: () => Promise<void> }
+) {
   const user = req.user!;
   const campaignOwner = await prisma.campaign.findUnique({
     where: { id },
@@ -964,55 +1711,271 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
   const domain = messageIdDomain(authority.mailbox.email);
   await prisma.$transaction(
     async (tx) => {
+      if (typeof (tx as { $queryRaw?: unknown }).$queryRaw === "function") {
+        await lockCampaignForUpdate(tx, id);
+      } else {
+        await acquireSnapshotLock(tx, id);
+      }
+      if (hooks?.afterLock) {
+        await hooks.afterLock();
+      }
       const campaign = await getCampaignOr404(id, tx);
       if (campaign.status !== "PENDING_APPROVAL") throw AppError.conflict("INVALID_STATUS", "This campaign isn't waiting for approval.");
       if (!FOUNDER_SELF_APPROVAL_ALLOWED && campaign.approvalRequestedById === user.id) {
         throw AppError.forbidden("SELF_APPROVAL", "Another founder must approve a campaign you submitted.");
       }
 
-      const work = await buildReview(id, tx);
-      if (work.review.contentHash !== seen.contentHash || work.review.ready !== seen.ready) {
-        const previousDigests =
-          campaign.recipientDigests && typeof campaign.recipientDigests === "object" && !Array.isArray(campaign.recipientDigests)
-            ? (campaign.recipientDigests as Record<string, string>)
-            : {};
-        const currentDigests: Record<string, string> = {};
-        for (const r of work.ready) {
-          currentDigests[r.email.toLowerCase()] = hashString(
-            JSON.stringify({
-              status: "ready",
-              email: r.email.toLowerCase(),
-              subject: r.rendered.subject,
-              html: r.rendered.html,
-              text: r.rendered.text,
-              attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
-              purpose: campaign.outreachType,
-            })
+      // Check for an ACTIVE immutable submission snapshot (source of truth when present)
+      const activeSnapshot =
+        typeof (tx as { $queryRaw?: unknown }).$queryRaw === "function"
+          ? await getLatestSnapshotForCampaign(id, ["ACTIVE"], tx)
+          : null;
+
+      let work: ReviewWork;
+      let approvalHash: string;
+      let approvedSnapshotId: string | null = null;
+
+      if (activeSnapshot) {
+        // Strict snapshot validation — NEVER fall back to live review data when a snapshot exists
+        if (
+          !seen.snapshotId ||
+          !seen.snapshotHash ||
+          seen.snapshotId !== activeSnapshot.id ||
+          seen.snapshotHash !== activeSnapshot.snapshotHash
+        ) {
+          throw AppError.conflict(
+            "REVIEW_STALE",
+            "The submitted review snapshot does not match the active snapshot for this campaign. Refresh and review again before approving."
           );
         }
-        for (const s of work.skipped) {
-          currentDigests[s.email.toLowerCase()] = hashString(
-            JSON.stringify({
-              status: "skipped",
-              email: s.email.toLowerCase(),
-              reason: s.reason,
-              purpose: campaign.outreachType,
-            })
+
+        const cfg = activeSnapshot.templateConfig;
+        // Fail closed if frozen delivery settings are missing or malformed on an ACTIVE snapshot
+        if (!isValidSnapshotDeliverySettings(cfg.deliverySettings)) {
+          throw AppError.conflict(
+            "SNAPSHOT_INVALID",
+            "The active review snapshot is missing valid frozen delivery settings. Return to draft and re-submit for review before approving."
           );
         }
-        const addedEmails = Object.keys(currentDigests).filter((e) => !(e in previousDigests));
-        const removedEmails = Object.keys(previousDigests).filter((e) => !(e in currentDigests));
-        const changedEmails = Object.keys(currentDigests).filter(
-          (e) => e in previousDigests && previousDigests[e] !== currentDigests[e]
-        );
-        throw AppError.conflict(
-          "REVIEW_STALE",
-          "The template, recipients, attachments, purpose, or screening state changed since you reviewed it. Review it again before approving.",
-          { changedEmails, addedEmails, removedEmails }
-        );
-      }
-      if (work.review.templateErrors.length || work.review.ready === 0) {
-        throw AppError.badRequest("NOT_READY", "This campaign has no recipients ready to receive it.");
+        // Verify mutable campaign delivery settings (sender, automation, rate, schedule) were NOT altered
+        // while the campaign waited in PENDING_APPROVAL.
+        const liveDelivery = {
+          fromName: campaign.fromName,
+          fromEmail: campaign.fromEmail ?? null,
+          replyTo: campaign.replyTo ?? null,
+          mailboxId: campaign.mailboxId ?? null,
+          outreachIdentityId: campaign.outreachIdentityId ?? null,
+          sendRatePerMinute: campaign.sendRatePerMinute,
+          automationMode: campaign.automationMode,
+          scheduleConfig: campaign.scheduleConfig ?? null,
+        };
+        if (canonicalJson(liveDelivery) !== canonicalJson(cfg.deliverySettings)) {
+          throw AppError.conflict(
+            "REVIEW_STALE",
+            "Campaign sender, automation, rate, or schedule settings changed after submission. Return to draft and re-submit for review before approving."
+          );
+        }
+
+        const templateById = new Map(cfg.templates.map((t) => [t.id, t]));
+        const step0TplConfig = cfg.sequenceSteps.find((s) => s.stepIndex === 0);
+        const overrideByContactId = new Map(cfg.overrides.map((o) => [o.contactId, o]));
+
+        const ready: ReadyRecipient[] = [];
+        const skipped: SkippedRecipient[] = [];
+        const now = new Date();
+        let frozenCount = 0;
+
+        for await (const batch of iterateSnapshotRecipientBatches(activeSnapshot.id, 200, tx)) {
+          frozenCount += batch.length;
+          const batchEmails = batch.map((r) => r.email);
+          const [suppressions, bouncedSends] = await Promise.all([
+            tx.suppressionEntry.findMany({ where: { email: { in: batchEmails } } }),
+            tx.send.findMany({
+              where: { email: { in: batchEmails }, bouncedAt: { not: null } },
+              select: { email: true },
+              distinct: ["email"],
+            }),
+          ]);
+          const suppressedBy = new Map(
+            suppressions.filter((s) => !s.expiresAt || s.expiresAt > now).map((s) => [s.email.toLowerCase(), s.reason])
+          );
+          const bouncedEmails = new Set(bouncedSends.map((b) => b.email.toLowerCase()));
+
+          for (const r of batch) {
+            const emailLower = r.email.toLowerCase();
+            const supReason = suppressedBy.get(emailLower);
+            if (supReason) {
+              skipped.push({
+                contactId: r.contactId ?? "",
+                email: r.email,
+                reason: `Suppressed: ${SUPPRESSION_REASON_LABELS[supReason]}`,
+                templateId: r.step0TemplateId,
+                templateVersion: r.step0TemplateVersion,
+              });
+              continue;
+            }
+            if (bouncedEmails.has(emailLower)) {
+              skipped.push({
+                contactId: r.contactId ?? "",
+                email: r.email,
+                reason: "Invalid email: Previous hard bounce",
+                templateId: r.step0TemplateId,
+                templateVersion: r.step0TemplateVersion,
+              });
+              continue;
+            }
+            if (r.personalizationStatus === "MISSING" || r.step0MissingFields.length > 0 || r.step0UnresolvedPlaceholders.length > 0) {
+              const detail =
+                r.step0MissingFields.length > 0
+                  ? `Missing: ${r.step0MissingFields.join(", ")}`
+                  : `Unresolved: ${r.step0UnresolvedPlaceholders.join(", ")}`;
+              skipped.push({
+                contactId: r.contactId ?? "",
+                email: r.email,
+                reason: detail,
+                templateId: r.step0TemplateId,
+                templateVersion: r.step0TemplateVersion,
+              });
+              continue;
+            }
+
+            const customOverride = r.contactId ? overrideByContactId.get(r.contactId) : undefined;
+            let rendered: ReturnType<typeof renderEmail>;
+            let attachments: StoredTemplateAttachment[] = [];
+            let isCustom = false;
+
+            if (customOverride && customOverride.isCustom && customOverride.customSubject && customOverride.customBodyHtml) {
+              rendered = {
+                subject: customOverride.customSubject,
+                html: customOverride.customBodyHtml,
+                text: customOverride.customBodyText || htmlToText(customOverride.customBodyHtml),
+                missingFields: [],
+              };
+              isCustom = true;
+              const tpl = templateById.get(customOverride.templateId);
+              if (tpl) attachments = tpl.attachments;
+            } else {
+              const tpl = templateById.get(r.step0TemplateId);
+              const parts: TemplateParts = tpl
+                ? { subject: tpl.subject, bodyHtml: tpl.bodyHtml, bodyText: tpl.bodyText }
+                : step0TplConfig
+                ? { subject: step0TplConfig.subject, bodyHtml: step0TplConfig.bodyHtml, bodyText: step0TplConfig.bodyText }
+                : { subject: campaign.template.subject, bodyHtml: campaign.template.bodyHtml, bodyText: campaign.template.bodyText };
+              attachments = tpl ? tpl.attachments : step0TplConfig ? step0TplConfig.attachments : [];
+              rendered = renderEmail(
+                parts,
+                contactMergeData({
+                  email: r.email,
+                  firstName: r.firstName,
+                  lastName: r.lastName,
+                  company: r.company,
+                  title: r.title,
+                  phone: r.phone,
+                  hotelSegment: r.hotelSegment,
+                  contactPersona: r.contactPersona,
+                  customFields: r.referencedCustomFields ?? {},
+                })
+              );
+            }
+
+            if (rendered.missingFields.length > 0) {
+              skipped.push({
+                contactId: r.contactId ?? "",
+                email: r.email,
+                reason: `Missing: ${rendered.missingFields.join(", ")}`,
+                templateId: r.step0TemplateId,
+                templateVersion: r.step0TemplateVersion,
+              });
+              continue;
+            }
+
+            ready.push({
+              contactId: r.contactId ?? "",
+              email: r.email,
+              rendered,
+              templateId: r.step0TemplateId,
+              templateVersion: r.step0TemplateVersion,
+              attachments,
+              templateName: r.step0TemplateName,
+              assignmentSource: r.step0AssignmentSource as ReadyRecipient["assignmentSource"],
+              assignmentReason: `Approved from immutable snapshot v${activeSnapshot.submissionVersion}`,
+              isCustom,
+            });
+          }
+        }
+
+        if (frozenCount === 0) {
+          throw AppError.badRequest("NOT_READY", "This snapshot contains no recipients.");
+        }
+        if (ready.length === 0) {
+          throw AppError.badRequest("NOT_READY", "This campaign has no recipients ready to receive it.");
+        }
+
+        approvalHash = activeSnapshot.snapshotHash!;
+        approvedSnapshotId = activeSnapshot.id;
+        work = {
+          review: {
+            total: frozenCount,
+            ready: ready.length,
+            templateErrors: [],
+            missingFields: [],
+            suppressed: [],
+            issueCount: skipped.length,
+            sample: [],
+            templateBreakdown: [],
+            rulesCount: cfg.rules.length,
+            contentHash: approvalHash,
+          },
+          ready,
+          skipped,
+        };
+      } else {
+        // Legacy campaign path (no review snapshot exists)
+        work = await buildReview(id, tx);
+        if (!seen.contentHash || seen.ready === undefined || work.review.contentHash !== seen.contentHash || work.review.ready !== seen.ready) {
+          const previousDigests =
+            campaign.recipientDigests && typeof campaign.recipientDigests === "object" && !Array.isArray(campaign.recipientDigests)
+              ? (campaign.recipientDigests as Record<string, string>)
+              : {};
+          const currentDigests: Record<string, string> = {};
+          for (const r of work.ready) {
+            currentDigests[r.email.toLowerCase()] = hashString(
+              JSON.stringify({
+                status: "ready",
+                email: r.email.toLowerCase(),
+                subject: r.rendered.subject,
+                html: r.rendered.html,
+                text: r.rendered.text,
+                attachmentIds: r.attachments.map((a) => `${a.id}:${a.size}:${a.name}`).sort(),
+                purpose: campaign.outreachType,
+              })
+            );
+          }
+          for (const s of work.skipped) {
+            currentDigests[s.email.toLowerCase()] = hashString(
+              JSON.stringify({
+                status: "skipped",
+                email: s.email.toLowerCase(),
+                reason: s.reason,
+                purpose: campaign.outreachType,
+              })
+            );
+          }
+          const addedEmails = Object.keys(currentDigests).filter((e) => !(e in previousDigests));
+          const removedEmails = Object.keys(previousDigests).filter((e) => !(e in currentDigests));
+          const changedEmails = Object.keys(currentDigests).filter(
+            (e) => e in previousDigests && previousDigests[e] !== currentDigests[e]
+          );
+          throw AppError.conflict(
+            "REVIEW_STALE",
+            "The template, recipients, attachments, purpose, or screening state changed since you reviewed it. Review it again before approving.",
+            { changedEmails, addedEmails, removedEmails }
+          );
+        }
+        if (work.review.templateErrors.length || work.review.ready === 0) {
+          throw AppError.badRequest("NOT_READY", "This campaign has no recipients ready to receive it.");
+        }
+        approvalHash = work.review.contentHash;
       }
 
       // Stage 1: Acquire deterministic per-email PostgreSQL advisory locks inside the approval transaction
@@ -1125,9 +2088,35 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
 
       const approvedAt = new Date();
       const approvedSequenceSnapshot =
-        campaign.sequenceSteps.length > 0
+        activeSnapshot && activeSnapshot.templateConfig.sequenceSteps.length > 0
           ? buildApprovedSequenceSnapshot({
-              approvalHash: work.review.contentHash,
+              approvalHash,
+              approvedAt,
+              scheduleConfig: activeSnapshot.templateConfig.deliverySettings?.scheduleConfig ?? campaign.scheduleConfig,
+              sequenceSteps: activeSnapshot.templateConfig.sequenceSteps.map((st) => ({
+                stepIndex: st.stepIndex,
+                purpose: st.purpose,
+                delayDays: st.delayDays,
+                delayBusinessDaysOnly: st.delayBusinessDaysOnly,
+                subjectMode: st.subjectMode,
+                customSubject: st.customSubject,
+                templateId: st.templateId,
+                promptInstructions: null,
+                template: {
+                  id: st.templateId,
+                  name: st.templateName,
+                  version: st.templateVersion,
+                  subject: st.subject,
+                  bodyHtml: st.bodyHtml,
+                  bodyText: st.bodyText,
+                  attachments: st.attachments,
+                },
+              })),
+              storedAttachmentsFn: storedAttachments,
+            })
+          : campaign.sequenceSteps.length > 0
+          ? buildApprovedSequenceSnapshot({
+              approvalHash,
               approvedAt,
               scheduleConfig: campaign.scheduleConfig,
               sequenceSteps: campaign.sequenceSteps,
@@ -1144,10 +2133,22 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
           approvedById: user.id,
           approvalRole: user.role,
           approvedAt,
-          subject: campaign.template.subject,
-          bodyHtml: campaign.template.bodyHtml,
-          bodyText: campaign.template.bodyText,
-          contentHash: work.review.contentHash,
+          subject: activeSnapshot
+            ? (activeSnapshot.templateConfig.sequenceSteps.find((s) => s.stepIndex === 0)?.subject ??
+              activeSnapshot.templateConfig.templates[0]?.subject ??
+              campaign.template.subject)
+            : campaign.template.subject,
+          bodyHtml: activeSnapshot
+            ? (activeSnapshot.templateConfig.sequenceSteps.find((s) => s.stepIndex === 0)?.bodyHtml ??
+              activeSnapshot.templateConfig.templates[0]?.bodyHtml ??
+              campaign.template.bodyHtml)
+            : campaign.template.bodyHtml,
+          bodyText: activeSnapshot
+            ? (activeSnapshot.templateConfig.sequenceSteps.find((s) => s.stepIndex === 0)?.bodyText ??
+              activeSnapshot.templateConfig.templates[0]?.bodyText ??
+              campaign.template.bodyText)
+            : campaign.template.bodyText,
+          contentHash: approvalHash,
           recipientDigests: recipientDigests as unknown as Prisma.InputJsonValue,
           ...(approvedSequenceSnapshot
             ? { approvedSequenceSnapshot: approvedSequenceSnapshot as unknown as Prisma.InputJsonValue }
@@ -1155,6 +2156,10 @@ export async function approveCampaign(req: Request, id: string, seen: { contentH
         },
         "This campaign isn't waiting for approval."
       );
+
+      if (approvedSnapshotId) {
+        await transitionSnapshotStatus(tx, approvedSnapshotId, "APPROVED", "Campaign approved.", user.id);
+      }
 
       const rows: Prisma.SendCreateManyInput[] = approvedReady.map((r) => {
         const sendId = crypto.randomUUID();
@@ -1310,13 +2315,13 @@ export async function startCampaign(req: Request, id: string, scheduleConfig?: C
 }
 
 export async function rescheduleRemainingCampaign(req: Request, id: string, scheduleConfig: CampaignScheduleConfig) {
-  const campaign = await getCampaignOr404(id);
-  if (!["APPROVED", "SENDING", "PAUSED"].includes(campaign.status)) {
-    throw AppError.conflict("INVALID_STATUS", "Only approved, sending, or paused campaigns can have remaining sends rescheduled.");
-  }
-
   return prisma.$transaction(
     async (tx) => {
+      const locked = await lockCampaignForUpdate(tx, id);
+      if (!["APPROVED", "SENDING", "PAUSED"].includes(locked.status)) {
+        throw AppError.conflict("INVALID_STATUS", "Only approved, sending, or paused campaigns can have remaining sends rescheduled.");
+      }
+
       const existingForSnapshot = await tx.campaign.findUnique({
         where: { id },
         select: { approvedSequenceSnapshot: true },
@@ -1543,54 +2548,63 @@ export async function reassignCampaign(
   if (req.user?.role !== "FOUNDER") {
     throw AppError.forbidden("FOUNDER_ONLY", "Only the Founder can reassign campaign ownership or sender configuration.");
   }
-  const campaign = await prisma.campaign.findUnique({
-    where: { id },
-    select: {
-      id: true,
-      name: true,
-      status: true,
-      createdById: true,
-      mailboxId: true,
-      outreachIdentityId: true,
-      fromName: true,
-      fromEmail: true,
-      replyTo: true,
-    },
-  });
-  if (!campaign) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
-
-  const targetOwnerId = input.ownerUserId ?? campaign.createdById;
-  if (!targetOwnerId) {
-    throw AppError.badRequest("OWNER_REQUIRED", "A target owner user is required.");
-  }
-  const targetOwner = await prisma.user.findUnique({
-    where: { id: targetOwnerId },
-    select: { id: true, name: true, role: true, status: true },
-  });
-  if (!targetOwner || targetOwner.status !== "ACTIVE") {
-    throw AppError.badRequest("OWNER_INACTIVE", "Target campaign owner must be an active user.");
-  }
-
-  const ownerChanged = targetOwner.id !== campaign.createdById;
-  let resolvedSender: Awaited<ReturnType<typeof resolveAndValidateCampaignSender>> | null = null;
-  if (ownerChanged || input.mailboxId !== undefined || input.outreachIdentityId !== undefined || input.fromName !== undefined || input.replyTo !== undefined) {
-    resolvedSender = await resolveAndValidateCampaignSender({
-      user: { id: targetOwner.id, role: targetOwner.role as any, name: targetOwner.name },
-      mailboxId: input.mailboxId !== undefined ? input.mailboxId : campaign.mailboxId,
-      outreachIdentityId:
-        input.outreachIdentityId !== undefined
-          ? input.outreachIdentityId
-          : ownerChanged
-          ? null
-          : campaign.outreachIdentityId,
-      fromName: input.fromName !== undefined ? input.fromName : targetOwner.name,
-      fromEmail: null,
-      replyTo: input.replyTo !== undefined ? input.replyTo : campaign.replyTo,
-      approveReplyTo: input.approveReplyTo,
-    });
-  }
 
   await prisma.$transaction(async (tx) => {
+    const locked = await lockCampaignForUpdate(tx, id);
+    if (locked.status !== "DRAFT") {
+      throw AppError.conflict(
+        "INVALID_STATUS",
+        "Only draft campaigns can be reassigned. Withdraw or duplicate the campaign first."
+      );
+    }
+
+    const campaign = await tx.campaign.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        status: true,
+        createdById: true,
+        mailboxId: true,
+        outreachIdentityId: true,
+        fromName: true,
+        fromEmail: true,
+        replyTo: true,
+      },
+    });
+    if (!campaign) throw AppError.notFound("CAMPAIGN_NOT_FOUND", "That campaign no longer exists.");
+
+    const targetOwnerId = input.ownerUserId ?? campaign.createdById;
+    if (!targetOwnerId) {
+      throw AppError.badRequest("OWNER_REQUIRED", "A target owner user is required.");
+    }
+    const targetOwner = await tx.user.findUnique({
+      where: { id: targetOwnerId },
+      select: { id: true, name: true, role: true, status: true },
+    });
+    if (!targetOwner || targetOwner.status !== "ACTIVE") {
+      throw AppError.badRequest("OWNER_INACTIVE", "Target campaign owner must be an active user.");
+    }
+
+    const ownerChanged = targetOwner.id !== campaign.createdById;
+    let resolvedSender: Awaited<ReturnType<typeof resolveAndValidateCampaignSender>> | null = null;
+    if (ownerChanged || input.mailboxId !== undefined || input.outreachIdentityId !== undefined || input.fromName !== undefined || input.replyTo !== undefined) {
+      resolvedSender = await resolveAndValidateCampaignSender({
+        user: { id: targetOwner.id, role: targetOwner.role as any, name: targetOwner.name },
+        mailboxId: input.mailboxId !== undefined ? input.mailboxId : campaign.mailboxId,
+        outreachIdentityId:
+          input.outreachIdentityId !== undefined
+            ? input.outreachIdentityId
+            : ownerChanged
+            ? null
+            : campaign.outreachIdentityId,
+        fromName: input.fromName !== undefined ? input.fromName : targetOwner.name,
+        fromEmail: null,
+        replyTo: input.replyTo !== undefined ? input.replyTo : campaign.replyTo,
+        approveReplyTo: input.approveReplyTo,
+      });
+    }
+
     await tx.campaign.update({
       where: { id },
       data: {
@@ -1604,19 +2618,6 @@ export async function reassignCampaign(
               replyTo: resolvedSender.replyTo,
               replyToApprovedById: resolvedSender.replyToApprovedById,
               replyToApprovedAt: resolvedSender.replyToApprovedAt,
-            }
-          : {}),
-      },
-    });
-    // Update unsent pending sends to reflect the reassigned owner/mailbox without touching historical sent records
-    await tx.send.updateMany({
-      where: { campaignId: id, status: "PENDING" },
-      data: {
-        sentByUserId: targetOwner.id,
-        ...(resolvedSender
-          ? {
-              mailboxId: resolvedSender.mailboxId,
-              outreachIdentityId: resolvedSender.outreachIdentityId,
             }
           : {}),
       },

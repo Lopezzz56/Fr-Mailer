@@ -19,6 +19,10 @@ import { acquireEmailAndRecipientLocks } from "../lib/recipient-lock.js";
 import { withFooter, unsubscribeUrl } from "./unsubscribe.js";
 import { contactMergeData, renderEmail } from "../../shared/merge.js";
 import {
+  getLatestSnapshotForCampaign,
+  getSnapshotRecipientMergeInputs,
+} from "./campaign-review-snapshot.js";
+import {
   CampaignScheduleConfigSchema,
   DEFAULT_ALLOWED_DAYS,
   calculateStepScheduledTime,
@@ -121,9 +125,20 @@ export async function onStepSent(
   const campaign = send.campaign;
   const nextStepIndex = send.stepIndex + 1;
 
-  // P0: Prefer the immutable approvedSequenceSnapshot whenever present — NEVER read mutable
-  // Template or CampaignSequenceStep rows for a campaign approved with a snapshot.
+  // P0: Check for an APPROVED immutable review snapshot.
+  // If one exists, NEVER fall back to mutable campaign.sequenceSteps or live Contact data.
+  const approvedReviewSnapshot =
+    typeof (db as { $queryRaw?: unknown }).$queryRaw === "function"
+      ? await getLatestSnapshotForCampaign(send.campaignId, ["APPROVED"], db as any)
+      : null;
+
   const frozenSnapshot = parseApprovedSequenceSnapshot((campaign as { approvedSequenceSnapshot?: unknown }).approvedSequenceSnapshot);
+  if (approvedReviewSnapshot && !frozenSnapshot && (!approvedReviewSnapshot.templateConfig || !Array.isArray(approvedReviewSnapshot.templateConfig.sequenceSteps))) {
+    throw AppError.conflict(
+      "APPROVED_SNAPSHOT_INVALID",
+      `Campaign ${send.campaignId} has an APPROVED review snapshot but is missing frozen sequence configuration.`
+    );
+  }
   const effectiveSteps = frozenSnapshot
     ? frozenSnapshot.steps.map((s) => ({
         stepIndex: s.stepIndex,
@@ -143,8 +158,29 @@ export async function onStepSent(
           attachments: s.attachments,
         },
       }))
+    : approvedReviewSnapshot
+    ? approvedReviewSnapshot.templateConfig.sequenceSteps.map((s) => ({
+        stepIndex: s.stepIndex,
+        purpose: s.purpose,
+        delayDays: s.delayDays,
+        delayBusinessDaysOnly: s.delayBusinessDaysOnly,
+        subjectMode: s.subjectMode,
+        customSubject: s.customSubject,
+        templateId: s.templateId,
+        template: {
+          id: s.templateId,
+          name: s.templateName,
+          version: s.templateVersion,
+          subject: s.subject,
+          bodyHtml: s.bodyHtml,
+          bodyText: s.bodyText,
+          attachments: s.attachments,
+        },
+      }))
     : campaign.sequenceSteps;
-  const effectiveScheduleRaw = frozenSnapshot ? frozenSnapshot.scheduleConfig : campaign.scheduleConfig;
+  const effectiveScheduleRaw = frozenSnapshot
+    ? frozenSnapshot.scheduleConfig
+    : approvedReviewSnapshot?.templateConfig.deliverySettings?.scheduleConfig ?? campaign.scheduleConfig;
   const nextStep = effectiveSteps.find((s) => s.stepIndex === nextStepIndex);
 
   const markScheduled = async (client: Tx | typeof prisma) => {
@@ -285,8 +321,28 @@ export async function onStepSent(
     return;
   }
 
-  // 5. Render email for the next step
-  const mergeData = send.contact ? contactMergeData(send.contact) : { email: send.email };
+  // 5. Render email for the next step (fail closed when APPROVED snapshot exists)
+  let mergeData = send.contact ? contactMergeData(send.contact) : { email: send.email };
+  if (approvedReviewSnapshot) {
+    const frozen = await getSnapshotRecipientMergeInputs(approvedReviewSnapshot.id, send.email, db as any);
+    if (!frozen) {
+      throw AppError.conflict(
+        "SNAPSHOT_RECIPIENT_MISSING",
+        `Missing frozen recipient merge data for ${send.email} in APPROVED snapshot ${approvedReviewSnapshot.id}.`
+      );
+    }
+    mergeData = contactMergeData({
+      email: frozen.email,
+      firstName: frozen.firstName,
+      lastName: frozen.lastName,
+      company: frozen.company,
+      title: frozen.title,
+      phone: frozen.phone,
+      hotelSegment: frozen.hotelSegment,
+      contactPersona: frozen.contactPersona,
+      customFields: frozen.referencedCustomFields ?? {},
+    });
+  }
   const baseSubject =
     nextStep.subjectMode === "THREADED"
       ? cleanThreadSubject(send.subject)
@@ -301,22 +357,26 @@ export async function onStepSent(
     mergeData
   );
 
+  const frozenDelivery = approvedReviewSnapshot?.templateConfig?.deliverySettings ?? null;
+  const effectiveFromName = frozenDelivery?.fromName ?? campaign.fromName;
+  const effectiveFromEmail = frozenDelivery ? frozenDelivery.fromEmail : campaign.fromEmail;
+  const effectiveMailboxId = frozenDelivery ? frozenDelivery.mailboxId : campaign.mailboxId;
   let mailbox = null;
-  if (campaign.mailboxId) {
-    mailbox = await getMailboxCredentials(campaign.mailboxId);
-  } else if (campaign.fromEmail) {
-    mailbox = await getMailboxCredentialsByEmail(campaign.fromEmail);
+  if (effectiveMailboxId) {
+    mailbox = await getMailboxCredentials(effectiveMailboxId);
+  } else if (effectiveFromEmail) {
+    mailbox = await getMailboxCredentialsByEmail(effectiveFromEmail);
   }
   const previousDomain = send.messageId.match(/@([^>]+)>/)?.[1];
   const domain = mailbox?.email
     ? messageIdDomain(mailbox.email)
-    : campaign.fromEmail
-    ? messageIdDomain(campaign.fromEmail)
+    : effectiveFromEmail
+    ? messageIdDomain(effectiveFromEmail)
     : previousDomain || messageIdDomain();
   const nextSendId = crypto.randomUUID();
-  const content = withFooter(rendered.html, rendered.text, unsubscribeUrl(nextSendId), campaign.fromName);
+  const content = withFooter(rendered.html, rendered.text, unsubscribeUrl(nextSendId), effectiveFromName);
 
-  const mode: CampaignAutomationMode = campaign.automationMode;
+  const mode: CampaignAutomationMode = (frozenDelivery?.automationMode as CampaignAutomationMode | undefined) ?? campaign.automationMode;
   const isAutomatic = mode === "AUTOMATIC";
   const isApprovalRequired = mode === "APPROVAL_REQUIRED";
 

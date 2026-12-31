@@ -432,6 +432,7 @@ model Campaign {
   collaborators       CampaignCollaborator[]
   conversations       Conversation[]
   recipientScreenings CampaignRecipientScreening[]
+  reviewSnapshots     CampaignReviewSnapshot[]
 
   @@index([status])
   @@index([contactListId])
@@ -726,6 +727,8 @@ model User {
   sendsInitiated         Send[]                 @relation("SendSentBy")
   conversationsOwned     Conversation[]         @relation("ConversationOwner")
   screeningDecisions     CampaignRecipientScreening[] @relation("ScreeningDecidedBy")
+  reviewSnapshotsSubmitted CampaignReviewSnapshot[]   @relation("ReviewSnapshotSubmittedBy")
+  reviewSnapshotsDecided   CampaignReviewSnapshot[]   @relation("ReviewSnapshotDecidedBy")
 
   @@index([role, status])
   @@map("users")
@@ -971,5 +974,99 @@ model CampaignRecipientScreening {
   @@index([campaignId, severity])
   @@index([email])
   @@map("campaign_recipient_screenings")
+}
+
+// ---------------------------------------------------------------------------
+// Campaign Review Snapshots (Phase A — additive only)
+// Stores immutable submission-time snapshots of campaign configuration,
+// per-recipient merge inputs, and per-step template assignments.
+// ---------------------------------------------------------------------------
+
+enum ReviewSnapshotStatus {
+  BUILDING
+  FAILED
+  ACTIVE
+  SUPERSEDED
+  APPROVED
+  REJECTED
+  WITHDRAWN
+}
+
+model CampaignReviewSnapshot {
+  id                String               @id @default(cuid())
+  campaignId        String
+  campaign          Campaign             @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  submissionVersion Int
+  snapshotHash      String?
+  configFingerprint String
+  status            ReviewSnapshotStatus @default(BUILDING)
+  submittedById     String?
+  submittedBy       User?                @relation("ReviewSnapshotSubmittedBy", fields: [submittedById], references: [id], onDelete: SetNull)
+  submittedAt       DateTime?            @db.Timestamptz
+  decidedById       String?
+  decidedBy         User?                @relation("ReviewSnapshotDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+  decidedAt         DateTime?            @db.Timestamptz
+  decisionNote      String?
+  templateConfig    Json
+  summary           Json?
+  errorMessage      String?
+  createdAt         DateTime             @default(now()) @db.Timestamptz
+  updatedAt         DateTime             @default(now()) @updatedAt @db.Timestamptz
+
+  recipients CampaignReviewRecipient[]
+
+  @@unique([campaignId, submissionVersion])
+  @@index([campaignId, status])
+  @@index([status, updatedAt])
+  @@map("campaign_review_snapshots")
+}
+
+model CampaignReviewRecipient {
+  id                     String                 @id @default(cuid())
+  snapshotId             String
+  snapshot               CampaignReviewSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  // Scalar ID (no FK) so contact deletion never mutates or removes historical snapshots
+  contactId              String?
+  email                  String                 @db.Citext
+  firstName              String?
+  lastName               String?
+  company                String?
+  title                  String?
+  phone                  String?
+  hotelSegment           String?
+  contactPersona         String?
+  personalizationStatus  String
+  effectiveGreeting      String
+  referencedCustomFields Json                   @default("{}")
+  recipientDigest        String
+
+  steps CampaignReviewRecipientStep[]
+
+  @@unique([snapshotId, email])
+  @@index([snapshotId, personalizationStatus, email, id], map: "crr_snapshot_status_email_id_idx")
+  @@index([snapshotId, email, id])
+  @@map("campaign_review_recipients")
+}
+
+model CampaignReviewRecipientStep {
+  id                     String                  @id @default(cuid())
+  recipientId            String
+  recipient              CampaignReviewRecipient @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  stepIndex              Int
+  // Scalar ID (no FK) so template edits/deletions never mutate or remove historical snapshots
+  templateId             String
+  templateName           String
+  templateVersion        Int
+  assignmentSource       String
+  personalizationStatus  String
+  missingFields          String[]                @default([])
+  fallbackFields         String[]                @default([])
+  unresolvedPlaceholders String[]                @default([])
+  stepDigest             String
+
+  @@unique([recipientId, stepIndex])
+  @@index([recipientId])
+  @@index([templateId, stepIndex])
+  @@map("campaign_review_recipient_steps")
 }
 

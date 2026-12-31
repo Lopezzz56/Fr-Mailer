@@ -365,7 +365,7 @@ describe("Phase A — Sender Identity Enforcement (Unit)", () => {
     await expect(approveAllPendingFollowUps("camp-sehej")).rejects.toThrow(/Sender identity mismatch/i);
   });
 
-  it("allows Founder to edit PENDING_APPROVAL campaigns and inspect personal resources without silently approving", async () => {
+  it("requires withdrawing PENDING_APPROVAL campaigns before editing (even for Founder) while keeping personal resource inspection", async () => {
     vi.spyOn(prisma.campaign, "findUnique").mockResolvedValue({
       id: "camp-review",
       status: "PENDING_APPROVAL",
@@ -376,9 +376,7 @@ describe("Phase A — Sender Identity Enforcement (Unit)", () => {
       sequenceSteps: [],
     } as any);
 
-    const founderEdit = await assertEditable("camp-review", { role: "FOUNDER" });
-    expect(founderEdit.status).toBe("PENDING_APPROVAL");
-
+    await expect(assertEditable("camp-review", { role: "FOUNDER" })).rejects.toThrow(/Withdraw the approval request/i);
     await expect(assertEditable("camp-review", { role: "EMPLOYEE" })).rejects.toThrow(/Withdraw the approval request/i);
 
     expect(canAccessTemplate({ id: "t1", scope: "PERSONAL", createdById: "emp-1" }, { id: "founder-1", role: "FOUNDER" })).toBe(true);

@@ -17,6 +17,11 @@ const mockTx = {
   send: { updateMany: vi.fn(), findMany: vi.fn(), update: vi.fn() },
   campaignRecipientState: { findMany: vi.fn(), updateMany: vi.fn() },
   auditLog: { create: vi.fn() },
+  $executeRaw: vi.fn().mockResolvedValue(1),
+  $queryRaw: vi.fn(async () => {
+    const c = await mockPrisma.campaign.findUnique();
+    return c ? [{ id: c.id, status: c.status }] : [];
+  }),
 };
 
 const mockPrisma = {
